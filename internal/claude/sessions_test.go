@@ -273,23 +273,87 @@ func TestLiveSessionsChecksTheProcessesTogetherAndAgainAfterAWhile(t *testing.T)
 	}
 }
 
-// ps can fail (no process slot, no descriptor). That must not drop a worker
-// from the list: the last answer stands, and a first look trusts the pid.
-func TestLiveSessionsKeepsTheLastAnswerWhenPsFails(t *testing.T) {
+// Workers start at different times, so their checks would come due one by
+// one. One due check must take all workers along, or ps runs once per worker.
+func TestLiveSessionsChecksAllWorkersWhenOneIsDue(t *testing.T) {
+	home := sessionHome(t)
+	me, parent := os.Getpid(), os.Getppid()
+	runs := stubProcStart(t, startedAtNow)
+	writeSessionFile(t, home, me, workerRecord(me, "aaaa0001"))
+	writeSessionFile(t, home, parent, workerRecord(parent, "bbbb0001"))
+	LiveSessions()
+
+	half := time.Now().Add(-recheckProcess / 2)
+	verified.checks[me] = processCheck{start: startedNow, same: true, at: time.Now().Add(-2 * recheckProcess)}
+	verified.checks[parent] = processCheck{start: startedNow, same: true, at: half}
+	if got, ok := LiveSessions(); !ok || len(got) != 2 || *runs != 2 {
+		t.Fatalf("LiveSessions() = %+v, %v after %d ps runs; want both workers, one more run", got, ok, *runs)
+	}
+	if !verified.checks[parent].at.After(half) {
+		t.Error("the worker that was not due must be checked in the same run")
+	}
+}
+
+// A new process can write a new record under a pid cav remembers. The old
+// answer is for the old process: ps must be asked again.
+func TestLiveSessionsAsksAgainWhenARecordHasANewStart(t *testing.T) {
+	home := sessionHome(t)
+	me := os.Getpid()
+	runs := stubProcStart(t, startedAtNow)
+	writeSessionFile(t, home, me, workerRecord(me, "aaaa0001"))
+	verified.checks[me] = processCheck{start: "Mon Jan  1 00:00:00 2001", same: false, at: time.Now()}
+
+	if got, ok := LiveSessions(); !ok || len(got) != 1 || *runs != 1 {
+		t.Errorf("LiveSessions() = %+v, %v after %d ps runs; want the worker, after one run", got, ok, *runs)
+	}
+}
+
+// When ps fails cav cannot tell a worker from a record a crash left behind.
+// It must say so, not trust the record: auto-stop acts on what is listed.
+func TestLiveSessionsCannotTellWhenPsFails(t *testing.T) {
 	home := sessionHome(t)
 	me, parent := os.Getpid(), os.Getppid()
 	stubProcStart(t, func(int) string { return "" })
-	writeSessionFile(t, home, me, workerRecord(me, "aaaa0001"))
 	writeSessionFile(t, home, parent, workerRecord(parent, "bbbb0001"))
-	old := time.Now().Add(-2 * recheckProcess)
-	verified.checks[parent] = processCheck{start: startedNow, same: false, at: old}
+	if got, ok := LiveSessions(); ok {
+		t.Errorf("ps printed nothing: LiveSessions() = %+v, true; want false", got)
+	}
+
+	// ps works (it lists cav) and leaves a pid out: that process has ended.
+	stubProcStart(t, func(pid int) string {
+		if pid == me {
+			return startedNow
+		}
+		return ""
+	})
+	if got, ok := LiveSessions(); !ok || len(got) != 0 {
+		t.Errorf("a pid ps leaves out: LiveSessions() = %+v, %v; want no worker, true", got, ok)
+	}
+}
+
+// A number too large for a pid would reach kill and ps as some other pid.
+func TestLiveSessionsSkipsARecordWithNoRealPid(t *testing.T) {
+	home := sessionHome(t)
+	me := os.Getpid()
+	var asked []int
+	orig := procStarts
+	procStarts = func(pids []int) map[int]string {
+		asked = append(asked, pids...)
+		return map[int]string{me: startedNow}
+	}
+	t.Cleanup(func() { procStarts = orig })
+	const wrapsToOne = 1<<32 + 1
+	writeSessionFile(t, home, me, workerRecord(me, "aaaa0001"))
+	writeSessionFile(t, home, 7, workerRecord(wrapsToOne, "bbbb0001"))
 
 	got, ok := LiveSessions()
 	if !ok || len(got) != 1 || got[0].JobID != "aaaa0001" {
-		t.Errorf("LiveSessions() = %+v, %v; want the worker seen for the first time, not the one ps refused before", got, ok)
+		t.Errorf("LiveSessions() = %+v, %v; want only the worker with a real pid", got, ok)
 	}
-	if _, kept := verified.checks[me]; kept {
-		t.Error("an answer ps did not give must not be remembered")
+	for _, pid := range asked {
+		if pid != me {
+			t.Errorf("ps was asked about %d, want only real pids", pid)
+		}
 	}
 }
 

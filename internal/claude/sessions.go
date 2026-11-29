@@ -120,7 +120,10 @@ func LiveSessions() (sessions []Session, ok bool) {
 		}
 	}
 	forgetAllBut(pids)
-	live := liveProcesses(workers)
+	live, ok := liveProcesses(workers)
+	if !ok {
+		return nil, false
+	}
 	for _, r := range workers {
 		if !live[r.PID] {
 			continue
@@ -177,8 +180,12 @@ var verified = struct {
 	checks map[int]processCheck
 }{checks: map[int]processCheck{}}
 
+// maxPID is above the largest pid of any system. A larger number in a record
+// is no pid: kill would cut it down to some other process's.
+const maxPID = 1 << 22
+
 func running(pid int) bool {
-	if pid <= 0 {
+	if pid <= 0 || pid > maxPID {
 		return false
 	}
 	err := syscall.Kill(pid, 0)
@@ -186,22 +193,30 @@ func running(pid int) bool {
 }
 
 // liveProcesses reports which records still belong to the process that wrote
-// them. A record can outlive a crash, and its pid can go to another process.
-func liveProcesses(recs []sessionRecord) map[int]bool {
-	live, ask := checkedLately(recs)
-	if len(ask) > 0 {
-		pids := make([]int, len(ask))
-		for i, r := range ask {
-			pids[i] = r.PID
-		}
-		checkNow(ask, procStarts(pids), live)
+// them: a pid can go to another process. ok is false when ps gave no answer.
+func liveProcesses(recs []sessionRecord) (live map[int]bool, ok bool) {
+	live, due := checkedLately(recs)
+	if !due {
+		return live, true
 	}
-	return live
+	// ps is asked about cav too: when even cav is missing, ps has failed.
+	pids := []int{os.Getpid()}
+	for _, r := range recs {
+		if running(r.PID) {
+			pids = append(pids, r.PID)
+		}
+	}
+	starts := procStarts(pids)
+	if _, listed := starts[os.Getpid()]; !listed {
+		return nil, false
+	}
+	checkNow(recs, starts, live)
+	return live, true
 }
 
-// checkedLately answers from the remembered checks, and returns the records
-// of running processes that need a new one.
-func checkedLately(recs []sessionRecord) (live map[int]bool, ask []sessionRecord) {
+// checkedLately answers from the remembered checks. due tells that a running
+// process has no fresh answer, so ps must run.
+func checkedLately(recs []sessionRecord) (live map[int]bool, due bool) {
 	live = make(map[int]bool, len(recs))
 	verified.Lock()
 	defer verified.Unlock()
@@ -213,22 +228,22 @@ func checkedLately(recs []sessionRecord) (live map[int]bool, ask []sessionRecord
 		case known && c.start == r.ProcStart && time.Since(c.at) < recheckProcess:
 			live[r.PID] = c.same
 		default:
-			ask = append(ask, r)
+			due = true
 		}
 	}
-	return live, ask
+	return live, due
 }
 
-// checkNow answers from what ps printed, and remembers it. ps lists every pid
-// that runs, so a missing one means ps failed: the last answer stands then.
-func checkNow(ask []sessionRecord, starts map[int]string, live map[int]bool) {
+// checkNow answers for every record from one ps run and remembers it, so the
+// workers come due together again. A pid ps does not list has ended.
+func checkNow(recs []sessionRecord, starts map[int]string, live map[int]bool) {
 	verified.Lock()
 	defer verified.Unlock()
-	for _, r := range ask {
-		c, known := verified.checks[r.PID]
+	for _, r := range recs {
 		now, listed := starts[r.PID]
 		if !listed {
-			live[r.PID] = !known || c.start != r.ProcStart || c.same
+			live[r.PID] = false
+			delete(verified.checks, r.PID)
 			continue
 		}
 		same := r.ProcStart == "" || now == strings.Join(strings.Fields(r.ProcStart), " ")

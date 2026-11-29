@@ -1,6 +1,7 @@
 package claude
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -73,14 +74,20 @@ func replace(t *testing.T, path string, n int) {
 	}
 }
 
-// openFiles counts this process's open file descriptors.
+// openFiles counts this process's open file descriptors. It reads the names
+// only: with a kqueue open, a stat of each entry of /dev/fd fails on macOS.
 func openFiles(t *testing.T) int {
 	t.Helper()
-	fds, err := os.ReadDir("/dev/fd")
+	dir, err := os.Open("/dev/fd")
 	if err != nil {
-		t.Skip("cannot count open files here: " + err.Error())
+		t.Fatal(err)
 	}
-	return len(fds)
+	defer dir.Close()
+	names, err := dir.Readdirnames(-1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(names)
 }
 
 // Which fsnotify events are a change cav shows. No clock in this test.
@@ -106,36 +113,36 @@ func TestWatcherMatters(t *testing.T) {
 	}
 }
 
-// The stat check, with no clock and no goroutine: what counts as a change of
-// a file that is replaced by a rename.
-func TestWatcherChecksTheReplacedFiles(t *testing.T) {
-	root := t.TempDir()
-	job := filepath.Join(root, "jobs", "aaaa0001")
-	other := filepath.Join(root, "jobs", "bbbb0001")
-	for _, dir := range []string{job, other} {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+// statWatcher is a watcher with the stat check only: no fsnotify, no clock,
+// no goroutine. It checks the roster and tracks job aaaa0001.
+func statWatcher(t *testing.T) (w *Watcher, root, state, roster string) {
+	t.Helper()
+	root = t.TempDir()
+	for _, dir := range []string{"sessions", "jobs/aaaa0001", "jobs/bbbb0001"} {
+		if err := os.MkdirAll(filepath.Join(root, dir), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
-	state, roster := filepath.Join(job, "state.json"), filepath.Join(root, "daemon", "roster.json")
+	state, roster = filepath.Join(root, "jobs", "aaaa0001", "state.json"), filepath.Join(root, "daemon", "roster.json")
 	write(t, state, "{}")
-	w := &Watcher{sessions: filepath.Join(root, "sessions"), stamps: map[string]fileStamp{}, keep: map[string]bool{roster: true}}
-	w.stamps[roster] = stampOf(roster) // not there yet
+	w = &Watcher{sessions: filepath.Join(root, "sessions"), jobs: filepath.Join(root, "jobs"),
+		stamps: map[string]fileStamp{roster: stampOf(roster)}, keep: map[string]bool{roster: true}}
 	w.TrackJobs([]string{"aaaa0001"})
+	return w, root, state, roster
+}
 
-	if w.replaced() {
+// What counts as a change of a file that claude replaces by a rename.
+func TestWatcherChecksTheReplacedFiles(t *testing.T) {
+	w, root, state, roster := statWatcher(t)
+	if w.filesChanged() {
 		t.Error("nothing changed since the job was tracked")
 	}
 	replace(t, state, 1)
-	if !w.replaced() || w.replaced() {
+	if !w.filesChanged() || w.filesChanged() {
 		t.Error("a replaced record must count as a change, once")
 	}
-	write(t, state, `{"written":"in place"}`)
-	if !w.replaced() {
-		t.Error("a record written in place must count too")
-	}
-	write(t, filepath.Join(other, "state.json"), "{}")
-	if w.replaced() {
+	write(t, filepath.Join(root, "jobs", "bbbb0001", "state.json"), "{}")
+	if w.filesChanged() {
 		t.Error("the record of a job with no worker is not checked")
 	}
 
@@ -143,22 +150,97 @@ func TestWatcherChecksTheReplacedFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	write(t, roster, "{}")
-	if !w.replaced() {
+	if !w.filesChanged() {
 		t.Error("a roster that appears must count as a change")
-	}
-
-	w.TrackJobs([]string{"aaaa0001", "bbbb0001"}) // tracked twice: the stamp must stay
-	if err := os.RemoveAll(job); err != nil {
-		t.Fatal(err)
-	}
-	if !w.replaced() || len(w.stamps) != 2 {
-		t.Errorf("a deleted job must count as a change and leave the check: %d files checked, want the roster and one job", len(w.stamps))
 	}
 	if err := os.Remove(roster); err != nil {
 		t.Fatal(err)
 	}
-	if !w.replaced() || len(w.stamps) != 2 {
-		t.Error("the roster is checked also while it does not exist")
+	if !w.filesChanged() || len(w.stamps) != 2 {
+		t.Error("a roster that goes must count, and it is checked also while it does not exist")
+	}
+}
+
+// Each part of the stamp catches a change the other two miss.
+func TestWatcherStampTellsTwoVersionsApart(t *testing.T) {
+	w, _, state, _ := statWatcher(t)
+	old := time.Now().Add(-time.Hour)
+	backdate := func() {
+		if err := os.Chtimes(state, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	replace(t, state, 1)
+	backdate()
+	w.filesChanged()
+
+	replace(t, state, 2) // a new file of the same size, then given the same time
+	backdate()
+	if !w.filesChanged() {
+		t.Error("a new file of the same size and time must count: its inode differs")
+	}
+	write(t, state, `{"n":3}`) // in place: the same inode and size
+	if !w.filesChanged() {
+		t.Error("a write in place of the same size must count: its time differs")
+	}
+	write(t, state, `{"n":"four"}`)
+	backdate()
+	w.filesChanged()
+	write(t, state, `{"n":5}`)
+	backdate()
+	if !w.filesChanged() {
+		t.Error("a write in place with the same time must count: its size differs")
+	}
+}
+
+// A job is checked from the first TrackJobs call until its directory is gone.
+func TestWatcherTracksAJobUntilItIsDeleted(t *testing.T) {
+	w, root, state, _ := statWatcher(t)
+	replace(t, state, 1)
+	w.TrackJobs([]string{"aaaa0001", "bbbb0001"}) // tracked twice: the old stamp must stay
+	if !w.filesChanged() {
+		t.Error("tracking a job again must not hide a change since the last look")
+	}
+	w.TrackJobs(nil) // the workers ended: claude still writes the last state
+	replace(t, state, 2)
+	if !w.filesChanged() {
+		t.Error("the last state of a job whose worker ended must count")
+	}
+
+	if err := os.RemoveAll(filepath.Join(root, "jobs", "aaaa0001")); err != nil {
+		t.Fatal(err)
+	}
+	if !w.filesChanged() || len(w.stamps) != 2 {
+		t.Errorf("a deleted job must count as a change and leave the check: %d files checked, want the roster and one job", len(w.stamps))
+	}
+}
+
+// fsnotify misses the end of a record that lived too short to be opened. The
+// directory's own stamp still shows it, unless fsnotify reported the change.
+func TestWatcherSeesARecordGoWithoutAnEvent(t *testing.T) {
+	w, _, _, _ := statWatcher(t)
+	w.stamps[w.sessions], w.keep[w.sessions] = stampOf(w.sessions), true
+	record := filepath.Join(w.sessions, "123.json")
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(w.sessions, old, old); err != nil {
+		t.Fatal(err)
+	}
+	w.filesChanged()
+
+	write(t, record, "{}")
+	w.sawRecords() // fsnotify reported the new record
+	if w.filesChanged() {
+		t.Error("a change fsnotify reported must not be reported a second time")
+	}
+	if err := os.Chtimes(w.sessions, old, old); err != nil {
+		t.Fatal(err)
+	}
+	w.sawRecords()
+	if err := os.Remove(record); err != nil { // no event for this one
+		t.Fatal(err)
+	}
+	if !w.filesChanged() {
+		t.Error("a record that goes with no event must show in the directory's stamp")
 	}
 }
 
@@ -282,6 +364,20 @@ func TestWatcherTellsWhenAnExtraFileChanges(t *testing.T) {
 	replace(t, marks, 1)
 	if !changed(w) {
 		t.Error("a replaced extra file must count as a change")
+	}
+}
+
+// An fsnotify error can mean a lost event, so cav looks again.
+func TestWatcherRefreshesOnAnFsnotifyError(t *testing.T) {
+	events, errs := make(chan fsnotify.Event), make(chan error)
+	w := &Watcher{events: events, errs: errs, changed: make(chan struct{}, 1)}
+	go w.run()
+	defer close(events)
+
+	events <- fsnotify.Event{Name: "/h/.claude/sessions/1.json", Op: fsnotify.Chmod}
+	errs <- errors.New("the event queue overflowed")
+	if !changed(w) {
+		t.Error("an fsnotify error must count as a change")
 	}
 }
 

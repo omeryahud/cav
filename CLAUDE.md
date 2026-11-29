@@ -121,9 +121,14 @@ bulk of the work. Don't "simplify" back to a single source.
    skipped. The pid is checked with `kill 0` on every read, and its start time
    with **one `ps` for all workers** (`liveProcesses`), again every
    `recheckProcess` (1 min), because a pid can go to another process. Both
-   answers are remembered, "not the same process" too. When `ps` fails (it
-   lists every pid that runs, so a missing one means it failed) the last
-   answer stands, and a worker seen for the first time is trusted. A record
+   answers are remembered, "not the same process" too. When one worker is due,
+   all are checked in that run, so they come due together and `ps` runs once a
+   minute, not once per worker. The same `ps` is asked about **cav itself**:
+   when cav is missing from the answer, `ps` failed and cav cannot tell
+   (`ok = false`); when cav is listed, a pid `ps` leaves out has ended. A
+   stale record must never be trusted because `ps` failed: auto-stop acts on
+   what is listed. A number above `maxPID` is no pid (kill would cut it down
+   to some other process's), so such a record is skipped. A record
    that does not parse is skipped when its process (the file name is the pid)
    has ended. For a running process it is read once more (`retryRecord`:
    records are rewritten in place, so a read can land in a write).
@@ -142,18 +147,28 @@ sessions but differ after branch/respawn (e.g. session `72cdfc0f` ↔ job
 `doRefresh` (in `model.go`) merges them in a background goroutine
 (`refreshLoop`); results flow to the update loop via a channel (`waitRefresh`),
 which re-arms itself each time. **A refresh is driven by file events, not by a
-timer** (`claude.Watcher`): cav sleeps until a file it reads changes, `r` is
-pressed, or `eventInterval` passes (`list.safetyPollMs`, 60s;
+timer** (`claude.Watcher`): the refresh loop sleeps until the watcher reports
+a change, `r` is pressed, or `eventInterval` passes (`list.safetyPollMs`, 60s;
 `list.idleRefreshMs`, 10s, when auto-stop is on, because an attach leaves no
 file and auto-stop needs a steady scan). A keypress alone starts no refresh.
-The watcher has two parts, by how claude writes each file:
+The watcher itself wakes once a second for its stat check, which starts no
+process and opens no file. It has two parts, by how claude writes each file:
 - **fsnotify (kqueue)** for what is written in place, created or deleted: the
   process records in `sessions/` (a status change rewrites the record in
   place), `daemon/attach-journal/`, and `jobs/` (a job appears or goes).
-- **A `stat` every second** (`statEvery`, `Watcher.replaced`) for what is
+  fsnotify holds one open file per entry of these three directories (about 45
+  here, with 33 jobs). The count does not move when a job record is replaced.
+- **A `stat` every second** (`statEvery`, `Watcher.filesChanged`) for what is
   replaced by a rename: the job records `jobs/<id>/state.json` of the sessions
   that had a worker while this cav runs, `daemon/roster.json`, and cav's own
   `unparked.json`. A file's stamp is its inode, size and modification time.
+  The `sessions/` directory is stamped too: fsnotify misses the end of a
+  record that lived too short to be opened (a worker that dies at start;
+  measured: 12 of 16 deletes within 300ms gave no event), but the directory's
+  time still moves. `sawRecords` takes a new stamp when fsnotify did report
+  the change, so one change does not start two refreshes. Such a short-lived
+  record can also leave one open file inside fsnotify (5 of 100 at a life of
+  150ms, none at 1s): rare, and out of cav's hands.
   ⚠️ Do not put these files back under fsnotify. On kqueue it loses a file
   that is replaced by a rename (reproduced: after 40 quick replaces of a
   `state.json`, 5 of 5 later replaces gave no event; reviewers saw 76 of 120
@@ -181,7 +196,8 @@ The details that matter:
   record can show that much later. Tests wait up to 5s for an event.
 - **What neither part covers** shows at the next refresh, so up to
   `eventInterval` late: "N other cavs running", a worktree made outside cav,
-  and the retry after a failed git scan.
+  the retry after a failed git scan, and the job record of a session that had
+  no worker while this cav runs (it is not stat-checked).
 
 **Why:** one `claude agents --json` costs about 2.5s, 0.35 CPU-s and 164 MB of
 peak memory (measured), and the old loop started one on every refresh, back to
@@ -534,8 +550,9 @@ visible at a glance.
   not know is left alone, while `z` keeps its looser "not busy" rule); its
   last use is old enough; **no terminal is attached**; it has **no background
   work in flight**; it was not just removed with `d` (`m.justStopped`); and
-  claude itself names the job (`Session.JobID`, the `id` field of
-  `agents --json`, must equal the roster's job id: a job id guessed from the
+  claude itself names the job (`Session.JobID`, the `jobId` of the worker's
+  process record or the `id` field of `agents --json`, must equal the roster's
+  job id: a job id guessed from the
   on-disk records can belong to another session when two records share a
   session id). A session waiting for input counts as idle, on purpose. The
   inputs:
@@ -567,7 +584,9 @@ visible at a glance.
     agents` failed, so there are no statuses, the process scan failed, or an
     agents view is open; the header then shows `auto-stop paused: <reason>`
     from `watchErr`), and when a refresh is **stale**: every result carries
-    `at` (when `claude agents` returned, so it dates the statuses) and `done`
+    `at` (taken when the listing is in hand; the statuses are never newer
+    than it: in event mode they were read from the process records just
+    before, and `recheck` reads the record again before a stop) and `done`
     (when the refresh finished), and one handled more than `autoStopMaxAge`
     (5s, plus `list.minRefreshMs`) after `done` is ignored. That happens
     because the refresh
@@ -726,10 +745,13 @@ visible at a glance.
   startup — Init fires `createCmd` alongside the first refresh; the session is
   highlighted once it registers, exactly like the TUI `n`. The name is
   **required** (`-n` without one exits 2, like every create path). With
-  `-a`/`--attach` the registration attaches instead, once the session has a
-  worker (`highlightNew` consumes `attachNew` one-shot and calls
-  `openCurrent`; a job is listed from its job record before its worker runs,
-  and opening it then would respawn a worker that is starting), so stepping out
+  `-a`/`--attach` the session is highlighted when it is listed and opened
+  once it is in the live set (`openNew`). A job is listed from its job record
+  before its worker runs, and opening it then would take the respawn path on a
+  worker that is starting. The flag travels with the create it belongs to
+  (`createdMsg.attach`), so a failed create arms nothing and a later `n`
+  never attaches. The wait ends after `timeouts.commandMs` with a footer
+  note, and when the user opens the session by hand. Stepping out
   lands back in cav with it highlighted. `-a` anywhere among the args; `-a`
   without `-n` exits 2. No initial-prompt flag — the session starts idle.)
 

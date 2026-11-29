@@ -240,6 +240,23 @@ func TestAttachTargetsSeesAViewInsideAClaudeProcess(t *testing.T) {
 	}
 }
 
+// What `TZ=UTC LC_ALL=C ps -o pid=,lstart= -p 17377,2975,70118,54321` printed
+// here: padded pids, a one-digit day, and nothing for a pid that does not run.
+func TestParseProcStarts(t *testing.T) {
+	const out = "17377 Thu Nov 26 20:57:32 2026    \n 2975 Sun Nov  1 09:03:07 2026    \n70118 Wed Nov 25 11:58:41 2026    \n"
+	want := map[int]string{
+		17377: "Thu Nov 26 20:57:32 2026",
+		2975:  "Sun Nov 1 09:03:07 2026",
+		70118: "Wed Nov 25 11:58:41 2026",
+	}
+	if got := parseProcStarts(out); !reflect.DeepEqual(got, want) {
+		t.Errorf("parseProcStarts = %v, want %v", got, want)
+	}
+	if got := parseProcStarts("ps: process id too large: 999999\n"); len(got) != 0 {
+		t.Errorf("an error line gave %v, want nothing", got)
+	}
+}
+
 // A record cav cannot read must not hide the view another process shows.
 func TestAttachTargetsSeesAViewNextToABadRecord(t *testing.T) {
 	me := os.Getpid()

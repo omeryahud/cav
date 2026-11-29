@@ -341,6 +341,72 @@ func TestRefreshLoopRefreshesWhenAnotherCavSavesItsMarks(t *testing.T) {
 	}
 }
 
+// The loop must name the live workers to the watcher: their job records are
+// replaced by a rename, which only the watcher's stat check sees.
+func TestRefreshLoopRefreshesWhenAWorkersJobRecordIsReplaced(t *testing.T) {
+	sessions := loopHome(t)
+	job := filepath.Join(filepath.Dir(sessions), "jobs", "aaaa0001")
+	if err := os.MkdirAll(job, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	state := func(s string) []byte {
+		return []byte(`{"sessionId":"aaaa0001-sid","state":"` + s + `","updatedAt":"2026-11-27T10:00:00Z"}`)
+	}
+	if err := os.WriteFile(filepath.Join(job, "state.json"), state("working"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stubLiveRecords(t, []claude.Session{worker("aaaa0001", "idle")}, true)
+	stubLiveSessions(t, nil, nil)
+	stubAttachTargets(t, nil, true)
+	l := config.Defaults().List
+	l.MinRefresh, l.SafetyPoll = time.Millisecond, time.Hour
+	next, _ := startLoop(t, l)
+	if rr, ok := next(slowRefresh); !ok || rr.states["aaaa0001-sid"] != "working" {
+		t.Fatalf("first refresh: got one = %v, state %q; want the job as working", ok, rr.states["aaaa0001-sid"])
+	}
+
+	tmp := filepath.Join(job, "state.json.tmp.1")
+	if err := os.WriteFile(tmp, state("blocked"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, filepath.Join(job, "state.json")); err != nil {
+		t.Fatal(err)
+	}
+	if rr, ok := next(slowRefresh); !ok || rr.states["aaaa0001-sid"] != "blocked" {
+		t.Errorf("after the replace: got a refresh = %v, state %q; want one that shows blocked", ok, rr.states["aaaa0001-sid"])
+	}
+}
+
+// The loop must repair the watch before each refresh: a directory claude
+// makes after cav started is watched from the next refresh on.
+func TestRefreshLoopWatchesADirectoryMadeLater(t *testing.T) {
+	sessions := loopHome(t)
+	stubLiveRecords(t, nil, true)
+	stubLiveSessions(t, nil, nil)
+	stubAttachTargets(t, nil, true)
+	l := config.Defaults().List
+	l.MinRefresh, l.SafetyPoll = time.Millisecond, time.Hour
+	next, act := startLoop(t, l)
+	if _, ok := next(slowRefresh); !ok {
+		t.Fatal("no first refresh")
+	}
+
+	journal := filepath.Join(filepath.Dir(sessions), "daemon", "attach-journal")
+	if err := os.MkdirAll(journal, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	act.refreshNow() // any refresh repairs the watch
+	if _, ok := next(slowRefresh); !ok {
+		t.Fatal("no refresh on r")
+	}
+	if err := os.WriteFile(filepath.Join(journal, "gesture.json"), []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := next(slowRefresh); !ok {
+		t.Error("an attach in a journal made after the start must start a refresh")
+	}
+}
+
 // When the records cannot be read the loop polls the CLI. Its nap must still
 // end on r and on a file event, and the events must take over again after.
 func TestRefreshLoopPollsWhenTheRecordsFailAndComesBack(t *testing.T) {

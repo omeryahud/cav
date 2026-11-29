@@ -1,61 +1,114 @@
 package ui
 
 import (
+	"errors"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/omeryahud/cav/internal/claude"
+	"github.com/omeryahud/cav/internal/config"
 )
 
-// `cav -n -a`: once the created session registers (selectJobID resolves), the
-// refresh handler must attach to it — returning a non-nil exec command — and
-// consume the flag so stepping out doesn't re-attach.
-func TestAttachNewAttachesOnRegistration(t *testing.T) {
+// attachModel is a model with an old session and a new one, "fresh" (job1),
+// and a refresh that lists the new one with or without a worker.
+func attachModel(t *testing.T) (m *Model, fresh string, listing func(live bool) refreshResult) {
+	t.Helper()
 	t.Setenv("HOME", t.TempDir()) // opening a session may write the trust flag
 	t.Setenv("TMUX", "")
-	m := openModel(t, "fresh")
-	sid := m.all[0].SessionID
-	m.selectJobID = "job1"
-	m.attachNew = true
+	m = openModel(t, "aaa", "fresh")
+	fresh = m.all[1].SessionID
+	listing = func(live bool) refreshResult {
+		return refreshResult{sessions: m.all, roster: claude.Roster{fresh: "job1"},
+			states: map[string]string{}, live: map[string]bool{fresh: live}}
+	}
+	return m, fresh, listing
+}
 
-	live := map[string]bool{sid: true}
-	_, cmd := m.Update(refreshResult{
-		sessions: m.all,
-		roster:   claude.Roster{sid: "job1"},
-		states:   map[string]string{sid: "working"},
-		live:     live,
-	})
+// opened reports whether cav opened the session: an open stamps the entry time.
+func opened(m *Model, sessionID string) bool { return m.entered.At(sessionID) != 0 }
 
-	if m.attachNew {
-		t.Error("attachNew should be consumed once the session registers")
+// `cav -n -a`: the new session is highlighted when it is listed and opened
+// when its worker runs. Before that an open would respawn a starting worker.
+func TestAttachNewOpensTheSessionOnceItsWorkerRuns(t *testing.T) {
+	m, fresh, listing := attachModel(t)
+	m.Update(createdMsg{jobID: "job1", label: "fresh", attach: true})
+	m.Update(listing(false))
+	if cur := m.current(); cur == nil || cur.SessionID != fresh || opened(m, fresh) || m.attachJob != "job1" {
+		t.Fatalf("no worker yet: cursor on %+v, opened = %v, waiting for %q; want it highlighted and still waiting", cur, opened(m, fresh), m.attachJob)
 	}
-	if m.selectJobID != "" {
-		t.Error("selectJobID should be consumed")
-	}
-	if cmd == nil {
-		t.Fatal("want an attach command batched into the refresh result")
-	}
-	if cur := m.current(); cur == nil || cur.SessionID != sid {
-		t.Errorf("cursor should be on the new session, got %+v", cur)
+
+	m.cursor = 0 // the user moved on meanwhile
+	m.Update(listing(true))
+	if cur := m.current(); !opened(m, fresh) || m.attachJob != "" || cur == nil || cur.SessionID != fresh {
+		t.Errorf("the worker runs: opened = %v, still waiting for %q, cursor on %+v; want the session opened", opened(m, fresh), m.attachJob, cur)
 	}
 }
 
-// Without -a the same registration only highlights.
-func TestSelectWithoutAttachOnlyHighlights(t *testing.T) {
-	m := openModel(t, "fresh")
-	sid := m.all[0].SessionID
-	m.selectJobID = "job1"
-
-	m.Update(refreshResult{
-		sessions: m.all,
-		roster:   claude.Roster{sid: "job1"},
-		states:   map[string]string{sid: "working"},
-		live:     map[string]bool{sid: true},
-	})
-
-	if cur := m.current(); cur == nil || cur.SessionID != sid {
-		t.Errorf("cursor should be on the new session, got %+v", cur)
+// The same moments without -a only highlight.
+func TestANewSessionWithoutAttachIsOnlyHighlighted(t *testing.T) {
+	m, fresh, listing := attachModel(t)
+	m.Update(createdMsg{jobID: "job1", label: "fresh"})
+	m.Update(listing(true))
+	if cur := m.current(); cur == nil || cur.SessionID != fresh || opened(m, fresh) || m.attachJob != "" {
+		t.Errorf("cursor on %+v, opened = %v, waiting for %q; want it highlighted, not opened", cur, opened(m, fresh), m.attachJob)
 	}
-	if m.attachNew {
-		t.Error("attachNew should still be false")
+}
+
+// A worker that never starts must not leave -a armed: a session made later
+// would then open by itself.
+func TestAttachNewGivesUpWhenTheWorkerDoesNotStart(t *testing.T) {
+	m, fresh, listing := attachModel(t)
+	m.Update(createdMsg{jobID: "job1", label: "fresh", attach: true})
+	if wait := time.Until(m.attachBy); wait <= 0 || wait > m.cfg.Timeouts.Command {
+		t.Fatalf("the wait ends in %v, want within timeouts.commandMs", wait)
+	}
+
+	m.attachBy = time.Now().Add(-time.Second)
+	m.Update(listing(false))
+	if m.attachJob != "" || opened(m, fresh) || !strings.Contains(m.status, "did not start") {
+		t.Errorf("after its time: waiting for %q, opened = %v, note %q; want it given up with a note", m.attachJob, opened(m, fresh), m.status)
+	}
+	m.Update(listing(true))
+	if opened(m, fresh) {
+		t.Error("a worker that comes after cav gave up must not open the session")
+	}
+}
+
+// Opened by hand while -a waits: it must not open a second time.
+func TestAttachNewDoesNotOpenWhatTheUserOpened(t *testing.T) {
+	m, _, listing := attachModel(t)
+	m.Update(createdMsg{jobID: "job1", label: "fresh", attach: true})
+	m.Update(listing(false))
+
+	if cmd := m.openCurrent(); cmd == nil {
+		t.Fatal("setup: the session should open by hand")
+	}
+	m.cursor = 0 // stepped out, moved on
+	m.Update(listing(true))
+	if m.attachJob != "" || m.cursor != 0 {
+		t.Errorf("the worker runs: still waiting for %q, cursor at %d; want no second open and the cursor left alone", m.attachJob, m.cursor)
+	}
+}
+
+// -a belongs to the session `cav -n` makes. A create that fails arms nothing,
+// and a create from the TUI never attaches.
+func TestAttachTravelsWithTheCreateItBelongsTo(t *testing.T) {
+	m, fresh, listing := attachModel(t)
+	m.attachNew = true
+	m.Update(actionMsg{err: errors.New("claude --bg: failed")})
+	m.Update(createdMsg{jobID: "job1", label: "fresh"}) // a later `n`
+	m.Update(listing(true))
+	if m.attachJob != "" || opened(m, fresh) {
+		t.Errorf("a later create: waiting for %q, opened = %v; want only a highlight", m.attachJob, opened(m, fresh))
+	}
+
+	fakeClaude(t)
+	ns := config.Defaults().NewSession
+	for _, attach := range []bool{true, false} {
+		msg, ok := createCmd(t.TempDir(), "n", "", ns, 10*time.Second, attach)().(createdMsg)
+		if !ok || msg.attach != attach {
+			t.Errorf("createCmd(attach %v) gave %+v, want a createdMsg that carries it", attach, msg)
+		}
 	}
 }

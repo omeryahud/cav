@@ -19,12 +19,15 @@ var statEvery = time.Second
 // cav can refresh on a change and not on a timer.
 type Watcher struct {
 	fs       *fsnotify.Watcher
+	events   <-chan fsnotify.Event // fs.Events
+	errs     <-chan error          // fs.Errors
 	changed  chan struct{}
 	sessions string   // the process records: written in place, so fsnotify follows them
+	jobs     string   // the job directories
 	dirs     []string // the directories fsnotify watches
 
-	// stamps holds the files that are replaced by a rename. On kqueue fsnotify
-	// can stop following such a file, so these are checked with stat.
+	// stamps holds what is checked with stat: the files replaced by a rename,
+	// which fsnotify can lose on kqueue, and the list of process records.
 	mu     sync.Mutex
 	stamps map[string]fileStamp
 	keep   map[string]bool // checked even while they do not exist
@@ -49,14 +52,16 @@ func NewWatcher(extra ...string) (*Watcher, error) {
 		return nil, err
 	}
 	root := filepath.Join(home, ".claude")
-	w := &Watcher{fs: fs, changed: make(chan struct{}, 1), sessions: filepath.Join(root, "sessions"),
-		stamps: map[string]fileStamp{}, keep: map[string]bool{}}
+	w := &Watcher{fs: fs, events: fs.Events, errs: fs.Errors, changed: make(chan struct{}, 1), sessions: filepath.Join(root, "sessions"),
+		jobs: filepath.Join(root, "jobs"), stamps: map[string]fileStamp{}, keep: map[string]bool{}}
 	if err := fs.Add(w.sessions); err != nil {
 		fs.Close()
 		return nil, err
 	}
-	w.dirs = []string{w.sessions, filepath.Join(root, "daemon", "attach-journal"), filepath.Join(root, "jobs")}
-	for _, file := range append([]string{filepath.Join(root, "daemon", "roster.json")}, extra...) {
+	w.dirs = []string{w.sessions, filepath.Join(root, "daemon", "attach-journal"), w.jobs}
+	// The records directory too: fsnotify misses the end of a record that
+	// lived too short to be opened, but the directory's time still moves.
+	for _, file := range append([]string{w.sessions, filepath.Join(root, "daemon", "roster.json")}, extra...) {
 		w.stamps[file], w.keep[file] = stampOf(file), true
 	}
 	w.Repair()
@@ -76,7 +81,7 @@ func (w *Watcher) TrackJobs(ids []string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	for _, id := range ids {
-		state := filepath.Join(filepath.Dir(w.sessions), "jobs", id, "state.json")
+		state := filepath.Join(w.jobs, id, "state.json")
 		if _, tracked := w.stamps[state]; !tracked {
 			w.stamps[state] = stampOf(state)
 		}
@@ -106,9 +111,9 @@ func stampOf(path string) fileStamp {
 	return s
 }
 
-// replaced reports whether a checked file changed since the last look, and
-// stops checking the record of a job that is gone.
-func (w *Watcher) replaced() bool {
+// filesChanged reports whether a checked file is new, gone or changed since
+// the last look. It stops checking the record of a job that is gone.
+func (w *Watcher) filesChanged() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	changed := false
@@ -130,25 +135,36 @@ func exists(path string) bool {
 	return err == nil
 }
 
+// sawRecords notes the records directory as seen now: fsnotify just reported
+// a change in it, so the stat check must not report the same change again.
+func (w *Watcher) sawRecords() {
+	w.mu.Lock()
+	w.stamps[w.sessions] = stampOf(w.sessions)
+	w.mu.Unlock()
+}
+
 func (w *Watcher) run() {
 	tick := time.NewTicker(statEvery)
 	defer tick.Stop()
 	for {
 		select {
-		case ev, ok := <-w.fs.Events:
+		case ev, ok := <-w.events:
 			if !ok {
 				return
 			}
 			if w.matters(ev) {
 				w.notify()
 			}
-		case _, ok := <-w.fs.Errors:
+			if filepath.Dir(ev.Name) == w.sessions {
+				w.sawRecords()
+			}
+		case _, ok := <-w.errs:
 			if !ok {
 				return
 			}
 			w.notify() // an event may be lost: look again
 		case <-tick.C:
-			if w.replaced() {
+			if w.filesChanged() {
 				w.notify()
 			}
 		}

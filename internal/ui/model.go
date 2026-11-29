@@ -128,8 +128,9 @@ type (
 	// createdMsg follows a session create (n or N): the UI selects (highlights)
 	// the new session in the list once it appears, keyed by its job id.
 	createdMsg struct {
-		jobID string
-		label string
+		jobID  string
+		label  string
+		attach bool // `cav -n -a`: open it once its worker runs
 	}
 	// forkedMsg follows F (fork) or C (clone) — both spawn a new bg session
 	// continuing parentSID's conversation. record distinguishes them: a fork
@@ -206,7 +207,9 @@ type Model struct {
 	autoOpen       string                       // session name from `cav -o`; opened on the first refresh that resolves it
 	initNewDir     string                       // `cav -n`: create a session here at startup ("" = off)
 	initNewName    string                       // optional name for the -n session
-	attachNew      bool                         // `-a`: attach to the -n session once it registers
+	attachNew      bool                         // `-a`: the -n create carries it to its createdMsg
+	attachJob      string                       // `-a`: the new job, opened once its worker runs
+	attachBy       time.Time                    // when cav stops waiting for that worker
 
 	// new-session directory picker
 	pickAll []string
@@ -295,7 +298,7 @@ func (m *Model) Init() tea.Cmd {
 	go refreshLoop(nil, m.refreshes, m.cfg.List, m.act, m.launchDir, m.cfg.AutoStop.After > 0)
 	if m.initNewDir != "" {
 		return tea.Batch(waitRefresh(m.refreshes),
-			createCmd(m.initNewDir, m.initNewName, "", m.cfg.NewSession, m.cfg.Timeouts.Command))
+			createCmd(m.initNewDir, m.initNewName, "", m.cfg.NewSession, m.cfg.Timeouts.Command, m.attachNew))
 	}
 	return waitRefresh(m.refreshes)
 }
@@ -661,7 +664,7 @@ func searchCmd(q string) tea.Cmd {
 	}
 }
 
-func createCmd(cwd, name, prompt string, ns config.NewSession, timeout time.Duration) tea.Cmd {
+func createCmd(cwd, name, prompt string, ns config.NewSession, timeout time.Duration, attach bool) tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
@@ -673,7 +676,7 @@ func createCmd(cwd, name, prompt string, ns config.NewSession, timeout time.Dura
 		if label == "" {
 			label = filepath.Base(cwd)
 		}
-		return createdMsg{jobID: jobID, label: label}
+		return createdMsg{jobID: jobID, label: label, attach: attach}
 	}
 }
 

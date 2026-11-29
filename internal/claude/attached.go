@@ -177,8 +177,14 @@ var procStarts = func(pids []int) map[int]string {
 	cmd := exec.Command("ps", "-o", "pid=,lstart=", "-p", strings.Join(list, ","))
 	cmd.Env = append(os.Environ(), "TZ=UTC", "LC_ALL=C")
 	out, _ := cmd.Output()
-	starts := make(map[int]string, len(pids))
-	for _, line := range strings.Split(string(out), "\n") {
+	return parseProcStarts(string(out))
+}
+
+// parseProcStarts reads the lines of `ps -o pid=,lstart=`: a pid, then its
+// start time with single spaces, as a session file holds it.
+func parseProcStarts(out string) map[int]string {
+	starts := map[int]string{}
+	for _, line := range strings.Split(out, "\n") {
 		if f := strings.Fields(line); len(f) > 1 {
 			if pid, err := strconv.Atoi(f[0]); err == nil {
 				starts[pid] = strings.Join(f[1:], " ")

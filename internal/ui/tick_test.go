@@ -162,40 +162,6 @@ func TestANewSessionAlreadyListedIsHighlightedAtOnce(t *testing.T) {
 	if cur := m.current(); cur == nil || cur.SessionID != fresh || m.selectJobID != "" {
 		t.Errorf("cursor on %+v, selectJobID %q; want the new session, with nothing left to select", cur, m.selectJobID)
 	}
-
-	// `cav -n -a`: the same moment opens the session.
-	t.Setenv("HOME", t.TempDir()) // opening a session may write the trust flag
-	t.Setenv("TMUX", "")
-	m = openModel(t, "aaa", "fresh")
-	m.attachNew = true
-	m.Update(listed)
-	if _, cmd := m.Update(createdMsg{jobID: "job1", label: "fresh"}); cmd == nil || m.attachNew {
-		t.Errorf("-a: command = %v, attachNew = %v; want an attach, used up", cmd != nil, m.attachNew)
-	}
-}
-
-// A new job is listed from its job record before its worker runs. Opening it
-// then would respawn a worker that is starting, so `cav -n -a` must wait.
-func TestAttachNewWaitsForTheWorker(t *testing.T) {
-	t.Setenv("HOME", t.TempDir()) // opening a session may write the trust flag
-	t.Setenv("TMUX", "")
-	m := openModel(t, "aaa", "fresh")
-	fresh := m.all[1].SessionID
-	listing := func(live bool) refreshResult {
-		return refreshResult{sessions: m.all, roster: claude.Roster{fresh: "job1"},
-			states: map[string]string{}, live: map[string]bool{fresh: live}}
-	}
-	m.attachNew = true
-	m.Update(listing(false))
-
-	m.Update(createdMsg{jobID: "job1", label: "fresh"})
-	if !m.attachNew || m.selectJobID != "job1" {
-		t.Fatalf("no worker yet: attachNew = %v, selectJobID = %q; want both kept for the next refresh", m.attachNew, m.selectJobID)
-	}
-	m.Update(listing(true))
-	if cur := m.current(); m.attachNew || m.selectJobID != "" || cur == nil || cur.SessionID != fresh {
-		t.Errorf("the worker runs: attachNew = %v, selectJobID = %q, cursor on %+v; want the session opened", m.attachNew, m.selectJobID, cur)
-	}
 }
 
 // A fork can be listed under its parent's name before `claude --bg` returns.
@@ -220,5 +186,26 @@ func TestAForkAlreadyListedIsHiddenUntilItHasItsName(t *testing.T) {
 		states: map[string]string{}, live: map[string]bool{child: true}})
 	if cur := m.current(); len(m.view) != 2 || cur == nil || cur.SessionID != child {
 		t.Errorf("view = %d rows, cursor on %+v; want the fork shown and highlighted", len(m.view), cur)
+	}
+}
+
+// A fork can also be listed under its typed name already. It is then done:
+// a rename by the user before the next refresh must not hide it.
+func TestAForkAlreadyListedUnderItsNameIsNotHiddenByARename(t *testing.T) {
+	m := openModel(t, "parent", "child")
+	child := m.all[1].SessionID
+	m.Update(refreshResult{sessions: m.all, roster: claude.Roster{child: "job2"},
+		states: map[string]string{}, live: map[string]bool{child: true}})
+
+	m.Update(forkedMsg{childJobID: "job2", parentSID: m.all[0].SessionID, cloneName: "child"})
+	if _, pending := m.pendingClone["job2"]; pending {
+		t.Fatal("the fork already carries its name: it must not stay pending")
+	}
+	if err := m.names.Set(child, "renamed"); err != nil {
+		t.Fatal(err)
+	}
+	m.recompute()
+	if len(m.view) != 2 {
+		t.Errorf("view = %d rows after the rename, want the fork still shown", len(m.view))
 	}
 }

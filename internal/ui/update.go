@@ -59,76 +59,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.ensurePreview()
 
 	case refreshResult:
-		m.all = msg.sessions
-		m.roster = msg.roster
-		m.otherCavs = msg.otherCavs
-		m.repoOf = msg.repoOf
-		m.worktrees = msg.worktrees
-		m.states = msg.states
-		m.live = msg.live
-		m.auto.workers, m.auto.attached, m.auto.watchErr = msg.workers, msg.attached, msg.watchErr
-		m.eventMode = msg.events
-		m.unparked.Reload() // another cav may have stopped sessions and marked them to stay here
-		// First refresh: fold the tree if configured, then make sure the launch
-		// directory (selected since startup) is not hidden inside a folded repo.
-		if m.startupLayout {
-			m.startupLayout = false
-			if m.cfg.DirPane.StartCollapsed {
-				m.collapseTree()
-			}
-			m.revealPath(m.launchDir)
-		}
-		m.expireStatus()
-		// Remember each session's name (persisted) so a later refresh that
-		// momentarily lacks it (the daemon drops it from agents --json, state.json
-		// often has none) — or a fresh startup — doesn't blank the row to the short
-		// id. Record real names only; never clear. seen.Set is a no-op when
-		// unchanged, and Save writes at most once per refresh, only on a change.
-		for i := range m.all {
-			if n := m.all[i].Name; n != "" && n != m.all[i].Short() {
-				m.seen.Set(m.all[i].SessionID, n)
-			}
-		}
-		if err := m.seen.Save(); err != nil {
-			m.err = err
-		}
-		// Drop optimistic stop-hides once confirmed (state is stopped) or the
-		// session is gone; statusOf then keeps genuinely-stopped ones hidden.
-		if len(m.justStopped) > 0 {
-			present := make(map[string]bool, len(msg.sessions))
-			for _, s := range msg.sessions {
-				present[s.SessionID] = true
-			}
-			for sid := range m.justStopped {
-				if !present[sid] || m.states[sid] == "stopped" {
-					delete(m.justStopped, sid)
-				}
-			}
-		}
-		m.retireClones()
-		m.recompute()
-		if cmd := m.highlightNew(); cmd != nil {
-			return m, tea.Batch(waitRefresh(m.refreshes), cmd)
-		}
-		// `cav -o <name>`: on the first refresh that has sessions, resolve the
-		// name and open the match — one shot, exactly as if ↵ was pressed on it.
-		// No/many matches degrade to the filter, so you're a keystroke from done.
-		if m.autoOpen != "" && len(m.all) > 0 {
-			name := m.autoOpen
-			m.autoOpen = ""
-			if cmd := m.openByName(name); cmd != nil {
-				return m, tea.Batch(waitRefresh(m.refreshes), cmd)
-			}
-		}
-		// Pump the next background refresh, and reload the selected preview.
-		cmds := []tea.Cmd{waitRefresh(m.refreshes)}
-		if cmd := m.reloadPreview(); cmd != nil {
-			cmds = append(cmds, cmd)
-		}
-		if cmd := m.autoStopIdle(msg.at, msg.done, time.Now()); cmd != nil {
-			cmds = append(cmds, cmd)
-		}
-		return m, tea.Batch(cmds...)
+		return m, m.handleRefresh(msg)
 
 	case autoStoppedMsg:
 		m.autoStopDone(msg, time.Now())
@@ -207,7 +138,11 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// already: the refresh its files started may have come first.
 		m.status = "created " + msg.label
 		m.selectJobID = msg.jobID // "" if the id couldn't be parsed → just won't auto-select
-		return m, m.highlightNew()
+		if msg.attach && msg.jobID != "" {
+			m.attachJob, m.attachBy = msg.jobID, time.Now().Add(m.cfg.Timeouts.Command)
+		}
+		m.highlightNew()
+		return m, m.openNew(time.Now())
 
 	case forkedMsg:
 		// Fork (F) or clone (C) created a new session continuing parentSID's
@@ -227,7 +162,8 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.selectJobID = msg.childJobID
 		m.retireClones()
 		m.recompute() // hides a fork that is listed under its parent's name already
-		return m, m.highlightNew()
+		m.highlightNew()
+		return m, nil
 
 	case tea.KeyMsg:
 		return m.handleKey(msg)
@@ -266,24 +202,121 @@ func (m *Model) retireClones() {
 	}
 }
 
-// highlightNew moves the cursor to the new session once it is listed. For
-// `cav -n -a` it waits for the worker and returns the attach.
-func (m *Model) highlightNew() tea.Cmd {
+// handleRefresh takes a refresh result into the model and starts what follows
+// from it: the next refresh, and an open, a preview load or an auto-stop round.
+func (m *Model) handleRefresh(msg refreshResult) tea.Cmd {
+	m.adopt(msg)
+	m.retireClones()
+	m.recompute()
+	m.highlightNew()
+	next := waitRefresh(m.refreshes)
+	if cmd := m.openNew(time.Now()); cmd != nil {
+		return tea.Batch(next, cmd)
+	}
+	// `cav -o <name>`: on the first refresh that has sessions, resolve the
+	// name and open the match, one shot, exactly as if ↵ was pressed on it.
+	if m.autoOpen != "" && len(m.all) > 0 {
+		name := m.autoOpen
+		m.autoOpen = ""
+		if cmd := m.openByName(name); cmd != nil {
+			return tea.Batch(next, cmd)
+		}
+	}
+	cmds := []tea.Cmd{next}
+	if cmd := m.reloadPreview(); cmd != nil {
+		cmds = append(cmds, cmd)
+	}
+	if cmd := m.autoStopIdle(msg.at, msg.done, time.Now()); cmd != nil {
+		cmds = append(cmds, cmd)
+	}
+	return tea.Batch(cmds...)
+}
+
+// adopt copies what a refresh found into the model.
+func (m *Model) adopt(msg refreshResult) {
+	m.all = msg.sessions
+	m.roster = msg.roster
+	m.otherCavs = msg.otherCavs
+	m.repoOf = msg.repoOf
+	m.worktrees = msg.worktrees
+	m.states = msg.states
+	m.live = msg.live
+	m.auto.workers, m.auto.attached, m.auto.watchErr = msg.workers, msg.attached, msg.watchErr
+	m.eventMode = msg.events
+	m.unparked.Reload() // another cav may have stopped sessions and marked them to stay here
+	// First refresh: fold the tree if configured, then make sure the launch
+	// directory (selected since startup) is not hidden inside a folded repo.
+	if m.startupLayout {
+		m.startupLayout = false
+		if m.cfg.DirPane.StartCollapsed {
+			m.collapseTree()
+		}
+		m.revealPath(m.launchDir)
+	}
+	m.expireStatus()
+	m.rememberNames()
+	m.dropConfirmedStops()
+}
+
+// rememberNames keeps each session's name, so a refresh or a start that lacks
+// it does not blank the row to the short id. Save writes only on a change.
+func (m *Model) rememberNames() {
+	for i := range m.all {
+		if n := m.all[i].Name; n != "" && n != m.all[i].Short() {
+			m.seen.Set(m.all[i].SessionID, n)
+		}
+	}
+	if err := m.seen.Save(); err != nil {
+		m.err = err
+	}
+}
+
+// dropConfirmedStops forgets the sessions hidden right after `d` once their
+// state says stopped, or once they are gone.
+func (m *Model) dropConfirmedStops() {
+	if len(m.justStopped) == 0 {
+		return
+	}
+	present := make(map[string]bool, len(m.all))
+	for _, s := range m.all {
+		present[s.SessionID] = true
+	}
+	for sid := range m.justStopped {
+		if !present[sid] || m.states[sid] == "stopped" {
+			delete(m.justStopped, sid)
+		}
+	}
+}
+
+// highlightNew moves the cursor to the new session once it is listed.
+func (m *Model) highlightNew() {
 	i := m.viewIndexByJobID(m.selectJobID)
 	if m.selectJobID == "" || i < 0 {
-		return nil
-	}
-	// Opening a session that has no worker yet would respawn one that starts.
-	if m.attachNew && !m.live[m.view[i].SessionID] {
-		return nil
+		return
 	}
 	m.cursor, m.previewScroll, m.selectJobID = i, 0, ""
 	m.prevAt = time.Time{} // load the preview of the newly selected session now
-	if !m.attachNew {
+}
+
+// openNew opens the session `cav -n -a` made once its worker runs: before
+// that, opening it would respawn a worker that is starting. The wait has an end.
+func (m *Model) openNew(now time.Time) tea.Cmd {
+	if m.attachJob == "" {
 		return nil
 	}
-	m.attachNew = false
-	return m.openCurrent()
+	if i := m.viewIndexByJobID(m.attachJob); i >= 0 && m.live[m.view[i].SessionID] {
+		m.attachJob = ""
+		if m.entered.At(m.view[i].SessionID) != 0 {
+			return nil // the user opened it by hand meanwhile
+		}
+		m.cursor = i
+		return m.openCurrent()
+	}
+	if now.After(m.attachBy) {
+		m.attachJob = ""
+		m.status = "the new session did not start in time: not opened (↵ opens it)"
+	}
+	return nil
 }
 
 // reloadPreview reloads the shown preview once its interval has passed, and
@@ -971,7 +1004,7 @@ func (m *Model) handleNewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, newProjectCmd(m.newCWD, m.newName, prompt, m.cfg.ProjectRoot, m.cfg.NewSession, m.cfg.Timeouts.Command)
 		}
 		m.status = "creating session…"
-		return m, createCmd(m.newCWD, m.newName, prompt, m.cfg.NewSession, m.cfg.Timeouts.Command)
+		return m, createCmd(m.newCWD, m.newName, prompt, m.cfg.NewSession, m.cfg.Timeouts.Command, false)
 	}
 	var cmd tea.Cmd
 	m.input, cmd = m.input.Update(msg)
