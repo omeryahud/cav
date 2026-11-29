@@ -377,9 +377,9 @@ func TestRefreshLoopRefreshesWhenAWorkersJobRecordIsReplaced(t *testing.T) {
 	}
 }
 
-// The loop must repair the watch before each refresh: a directory claude
-// makes after cav started is watched from the next refresh on.
-func TestRefreshLoopWatchesADirectoryMadeLater(t *testing.T) {
+// The loop must repair the watch before each refresh: when the records
+// directory was removed and made again, fsnotify has dropped its watch.
+func TestRefreshLoopRepairsTheRecordsWatch(t *testing.T) {
 	sessions := loopHome(t)
 	stubLiveRecords(t, nil, true)
 	stubLiveSessions(t, nil, nil)
@@ -390,20 +390,34 @@ func TestRefreshLoopWatchesADirectoryMadeLater(t *testing.T) {
 	if _, ok := next(slowRefresh); !ok {
 		t.Fatal("no first refresh")
 	}
+	quiet := func() {
+		for ok := true; ok; {
+			_, ok = next(2 * time.Second)
+		}
+	}
 
-	journal := filepath.Join(filepath.Dir(sessions), "daemon", "attach-journal")
-	if err := os.MkdirAll(journal, 0o755); err != nil {
+	if err := os.RemoveAll(sessions); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.MkdirAll(sessions, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	quiet()
 	act.refreshNow() // any refresh repairs the watch
 	if _, ok := next(slowRefresh); !ok {
 		t.Fatal("no refresh on r")
 	}
-	if err := os.WriteFile(filepath.Join(journal, "gesture.json"), []byte("{}"), 0o644); err != nil {
+	record := filepath.Join(sessions, "123.json")
+	if err := os.WriteFile(record, []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	quiet()
+	// A write in place leaves the directory as it was: only fsnotify sees it.
+	if err := os.WriteFile(record, []byte(`{"status":"idle"}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := next(slowRefresh); !ok {
-		t.Error("an attach in a journal made after the start must start a refresh")
+		t.Error("a record written in place in the new directory must start a refresh")
 	}
 }
 

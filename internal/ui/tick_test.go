@@ -192,14 +192,21 @@ func TestAForkAlreadyListedIsHiddenUntilItHasItsName(t *testing.T) {
 // A fork can also be listed under its typed name already. It is then done:
 // a rename by the user before the next refresh must not hide it.
 func TestAForkAlreadyListedUnderItsNameIsNotHiddenByARename(t *testing.T) {
-	m := openModel(t, "parent", "child")
+	m := openModel(t, "alpha", "beta") // the fork sorts after its parent
 	child := m.all[1].SessionID
 	m.Update(refreshResult{sessions: m.all, roster: claude.Roster{child: "job2"},
 		states: map[string]string{}, live: map[string]bool{child: true}})
+	m.cursor = 0
+	if cur := m.current(); cur == nil || cur.SessionID == child {
+		t.Fatalf("setup: the cursor must start on the parent, got %+v", cur)
+	}
 
-	m.Update(forkedMsg{childJobID: "job2", parentSID: m.all[0].SessionID, cloneName: "child"})
+	m.Update(forkedMsg{childJobID: "job2", parentSID: m.all[0].SessionID, cloneName: "beta"})
 	if _, pending := m.pendingClone["job2"]; pending {
 		t.Fatal("the fork already carries its name: it must not stay pending")
+	}
+	if cur := m.current(); cur == nil || cur.SessionID != child {
+		t.Errorf("cursor on %+v, want the fork highlighted at once: no later refresh is due", cur)
 	}
 	if err := m.names.Set(child, "renamed"); err != nil {
 		t.Fatal(err)
@@ -207,5 +214,37 @@ func TestAForkAlreadyListedUnderItsNameIsNotHiddenByARename(t *testing.T) {
 	m.recompute()
 	if len(m.view) != 2 {
 		t.Errorf("view = %d rows after the rename, want the fork still shown", len(m.view))
+	}
+}
+
+// A session's name is kept, so a refresh that lacks it does not blank the row
+// to the short id.
+func TestARefreshRemembersTheNames(t *testing.T) {
+	m := openModel(t, "deploy")
+	m.feedRefresh()
+	m.all[0].Name = "" // the daemon dropped the name from one listing
+	m.feedRefresh()
+	if got := m.displayName(m.all[0]); got != "deploy" {
+		t.Errorf("name after a refresh without it = %q, want the remembered one", got)
+	}
+}
+
+// A session hidden right after `d` stays hidden until its state says stopped,
+// or until it is gone. After that the hide is no longer needed.
+func TestARefreshDropsTheStopHidesThatAreConfirmed(t *testing.T) {
+	m := openModel(t, "aaa", "bbb")
+	a, b := m.all[0].SessionID, m.all[1].SessionID
+	m.justStopped = map[string]bool{a: true, b: true, "gone-sid": true}
+	refresh := func(states map[string]string) {
+		m.Update(refreshResult{sessions: m.all, roster: claude.Roster{}, states: states, live: map[string]bool{}})
+	}
+
+	refresh(map[string]string{a: "working", b: "stopped"})
+	if !m.justStopped[a] || m.justStopped[b] || m.justStopped["gone-sid"] {
+		t.Errorf("hides = %v; want only the one whose stop is not confirmed yet", m.justStopped)
+	}
+	refresh(map[string]string{a: "stopped", b: "stopped"})
+	if len(m.justStopped) != 0 {
+		t.Errorf("hides = %v, want none: every stop is confirmed", m.justStopped)
 	}
 }

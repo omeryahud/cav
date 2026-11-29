@@ -1,6 +1,7 @@
 package claude
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -16,6 +17,13 @@ import (
 // ErrAgentsView means a native agents view is open. It shows sessions inside
 // its own process, so no attach process tells which session is on screen.
 var ErrAgentsView = errors.New("a claude agents view is open")
+
+// errNoProcessCheck means ps gave no answer, so cav cannot tell whether a
+// claude shows the agents view inside itself.
+var errNoProcessCheck = errors.New("ps gave no answer")
+
+// psTimeout bounds one ps run: a ps that hangs must not hang the refresh loop.
+const psTimeout = 5 * time.Second
 
 // agentsViewSettle is how long a new `claude agents` process must last to
 // count as a view: ← in an attach passes through one until cav's watchdog ends it.
@@ -59,7 +67,11 @@ func AttachTargets() ([]string, error) {
 	knownViews.Lock()
 	knownViews.pids = views
 	knownViews.Unlock()
-	if len(views) > 0 || parkedView() {
+	parked, ok := parkedView()
+	if !ok {
+		return nil, errNoProcessCheck
+	}
+	if len(views) > 0 || parked {
 		return nil, ErrAgentsView
 	}
 	return targets, nil
@@ -156,15 +168,29 @@ func agentsView(args []string) bool {
 }
 
 // parkedView reports whether a claude shows the agents view inside itself: ←
-// in a plain claude parks the conversation and notes the job in its session file.
-func parkedView() bool {
+// in a plain claude parks the conversation and notes the job in its session
+// file. ok is false when ps gave no answer about those processes.
+func parkedView() (parked, ok bool) {
 	recs, _ := readSessionRecords()
+	pids := []int{os.Getpid()} // cav too: when even cav is missing, ps has failed
 	for _, r := range recs {
-		if r.ParkedJobID != "" && sameProcess(r.PID, r.ProcStart) {
-			return true
+		if r.ParkedJobID != "" && running(r.PID) {
+			pids = append(pids, r.PID)
 		}
 	}
-	return false
+	if len(pids) == 1 {
+		return false, true
+	}
+	starts := procStarts(pids)
+	if _, listed := starts[os.Getpid()]; !listed {
+		return false, false
+	}
+	for _, r := range recs {
+		if now, listed := starts[r.PID]; listed && r.ParkedJobID != "" && sameStart(now, r.ProcStart) {
+			return true, true
+		}
+	}
+	return false, true
 }
 
 // procStarts returns when each pid started, as claude writes it in a session
@@ -174,7 +200,9 @@ var procStarts = func(pids []int) map[int]string {
 	for i, pid := range pids {
 		list[i] = strconv.Itoa(pid)
 	}
-	cmd := exec.Command("ps", "-o", "pid=,lstart=", "-p", strings.Join(list, ","))
+	ctx, cancel := context.WithTimeout(context.Background(), psTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "ps", "-o", "pid=,lstart=", "-p", strings.Join(list, ","))
 	cmd.Env = append(os.Environ(), "TZ=UTC", "LC_ALL=C")
 	out, _ := cmd.Output()
 	return parseProcStarts(string(out))
@@ -194,17 +222,10 @@ func parseProcStarts(out string) map[int]string {
 	return starts
 }
 
-// procStart returns when pid started, or "" when pid is not running.
-func procStart(pid int) string { return procStarts([]int{pid})[pid] }
-
-// sameProcess reports whether pid still is the process that wrote a record: a
-// record can outlive a crash, and the pid can go to another process.
-func sameProcess(pid int, started string) bool {
-	if pid <= 0 {
-		return false
-	}
-	now := procStart(pid)
-	return now != "" && (started == "" || now == strings.Join(strings.Fields(started), " "))
+// sameStart reports whether a process that started at now is the one that
+// wrote a record with this start time. A record with none is taken as it is.
+func sameStart(now, recorded string) bool {
+	return recorded == "" || now == strings.Join(strings.Fields(recorded), " ")
 }
 
 // attachedIDs returns the job ids that follow an `attach` argument on the same

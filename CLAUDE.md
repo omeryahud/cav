@@ -45,8 +45,8 @@ after.
     `JobRecord`/`ScanJobs`.
   - `sessions.go`: `LiveSessions`/`LiveSession`, the live workers read from
     claude's process records with no CLI call.
-  - `watch.go`: `Watcher`, file events (fsnotify) on the files claude writes
-    in place, and a one-second `stat` check of the files it replaces by a rename.
+  - `watch.go`: `Watcher`, file events (fsnotify) on the process records,
+    which claude writes in place, and a one-second `stat` check of the rest.
   - `attached.go`: `AttachTargets`, the process scan auto-stop uses.
   - `git.go` — git worktree access for the directory tree (`RepoRoot`,
     `Worktrees`, `DefaultBranch`, `AddWorktree`, `RemoveWorktree`).
@@ -109,8 +109,9 @@ bulk of the work. Don't "simplify" back to a single source.
    the **current** `sessionId`. This is the authoritative live
    `sessionId → jobId` mapping, *especially after a branch/fork* where (2) lags.
 
-4. **`~/.claude/sessions/<pid>.json`**: the record every claude process keeps of
-   itself. For a background worker (`kind: "bg"`, not `spare`) it holds
+4. **`~/.claude/sessions/<pid>.json`**: the record a claude session process
+   keeps of itself (workers and interactive sessions; an attach client keeps
+   none). For a background worker (`kind: "bg"`, not `spare`) it holds
    `pid, procStart, jobId, sessionId, cwd, name, startedAt, status,
    statusUpdatedAt`: the same fields `agents --json` prints for a live worker
    (compared on real data), plus **when the status last changed**.
@@ -121,14 +122,16 @@ bulk of the work. Don't "simplify" back to a single source.
    skipped. The pid is checked with `kill 0` on every read, and its start time
    with **one `ps` for all workers** (`liveProcesses`), again every
    `recheckProcess` (1 min), because a pid can go to another process. Both
-   answers are remembered, "not the same process" too. When one worker is due,
-   all are checked in that run, so they come due together and `ps` runs once a
-   minute, not once per worker. The same `ps` is asked about **cav itself**:
-   when cav is missing from the answer, `ps` failed and cav cannot tell
-   (`ok = false`); when cav is listed, a pid `ps` leaves out has ended. A
+   answers are remembered, "not the same process" too. When one worker needs
+   a new check, all are checked in that run, so `ps` runs once a minute, not
+   once per worker. It has a time limit (`psTimeout`, 5s), so a `ps` that
+   hangs cannot hang the refresh loop. The same `ps` is asked about **cav
+   itself**: when cav is missing from the answer, `ps` failed and cav cannot
+   tell (`ok = false`); when cav is listed, a pid `ps` leaves out has ended. A
    stale record must never be trusted because `ps` failed: auto-stop acts on
-   what is listed. A number above `maxPID` is no pid (kill would cut it down
-   to some other process's), so such a record is skipped. A record
+   what is listed. `parkedView` follows the same rule (see **Auto-stop**). A
+   number above `maxPID` is no pid (kill reads only its low 32 bits, which can
+   be another process), so such a record is skipped. A record
    that does not parse is skipped when its process (the file name is the pid)
    has ended. For a running process it is read once more (`retryRecord`:
    records are rewritten in place, so a read can land in a write).
@@ -152,48 +155,56 @@ a change, `r` is pressed, or `eventInterval` passes (`list.safetyPollMs`, 60s;
 `list.idleRefreshMs`, 10s, when auto-stop is on, because an attach leaves no
 file and auto-stop needs a steady scan). A keypress alone starts no refresh.
 The watcher itself wakes once a second for its stat check, which starts no
-process and opens no file. It has two parts, by how claude writes each file:
-- **fsnotify (kqueue)** for what is written in place, created or deleted: the
-  process records in `sessions/` (a status change rewrites the record in
-  place), `daemon/attach-journal/`, and `jobs/` (a job appears or goes).
-  fsnotify holds one open file per entry of these three directories (about 45
-  here, with 33 jobs). The count does not move when a job record is replaced.
-- **A `stat` every second** (`statEvery`, `Watcher.filesChanged`) for what is
-  replaced by a rename: the job records `jobs/<id>/state.json` of the sessions
-  that had a worker while this cav runs, `daemon/roster.json`, and cav's own
-  `unparked.json`. A file's stamp is its inode, size and modification time.
-  The `sessions/` directory is stamped too: fsnotify misses the end of a
-  record that lived too short to be opened (a worker that dies at start;
-  measured: 12 of 16 deletes within 300ms gave no event), but the directory's
-  time still moves. `sawRecords` takes a new stamp when fsnotify did report
-  the change, so one change does not start two refreshes. Such a short-lived
-  record can also leave one open file inside fsnotify (5 of 100 at a life of
-  150ms, none at 1s): rare, and out of cav's hands.
-  ⚠️ Do not put these files back under fsnotify. On kqueue it loses a file
-  that is replaced by a rename (reproduced: after 40 quick replaces of a
-  `state.json`, 5 of 5 later replaces gave no event; reviewers saw 76 of 120
-  single replaces give none). Setting the watch again by hand (`Remove` then
-  `Add`) raced fsnotify's own goroutine, which opens the new file too: each
-  race left one open file for good, 20 to 40 per hour per busy session. The
-  stat check costs a few system calls a second and opens nothing.
+process. It has two parts:
+- **fsnotify (kqueue) only for the process records** in `sessions/`. A status
+  change rewrites a record in place, cav wants it at once, and an in-place
+  write is the one thing fsnotify follows well. It holds one open file per
+  entry of that directory (8 here).
+- **A `stat` every second** (`statEvery`, `Watcher.filesChanged`) for all the
+  rest: the job records `jobs/<id>/state.json` of the sessions that had a
+  worker while this cav runs, `daemon/roster.json`, cav's own `unparked.json`
+  (each replaced by a rename), and the directories `jobs/` and
+  `daemon/attach-journal/` (a job or an attach comes or goes). A stamp is the
+  inode, size and modification time; a directory's stamp moves when an entry
+  comes, goes or is replaced. The names of the records are checked this way
+  too (`recordsChanged`, only when the directory's stamp moved): fsnotify
+  misses the end of a record that lived too short to be opened. When
+  fsnotify does report a record, `sawRecords` notes the names first, so one
+  change starts one refresh. A key file lies next to each record: it is in
+  neither the names nor the events that count, so it can neither start a
+  refresh nor hide a record's end.
+  ⚠️ Do not put any of these back under fsnotify. On kqueue it opens every
+  file of a watched directory and loses the ones that are replaced by a
+  rename or live only a moment, and each lost file stays open for good:
+  - A job record: after 40 quick replaces, 5 of 5 later ones gave no event.
+    Setting the watch again by hand (`Remove` then `Add`) raced fsnotify's
+    own goroutine and leaked 20 to 40 open files per hour per busy session.
+  - The attach journal: an entry is replaced a few times, renamed to
+    `*.claimed` and deleted within a moment. Four cavs that ran for an hour
+    held 14, 9, 7 and 5 open files for 4 entries, about one per attach.
+  The stat check opens nothing but the records directory, and only when its
+  stamp moved. One thing stays: a record that lives under about half a
+  second (a worker that dies at start) can leave one open file inside
+  fsnotify. That is rare and inside the library.
 
 The details that matter:
 - **One write, one refresh.** After an event the loop waits
   `list.minRefreshMs` (`settle`) and takes the events that came meanwhile, so
   it refreshes once and reads the finished file.
-- **`Watcher.Repair` runs before every refresh** and only adds a directory
-  that is not watched: `daemon/attach-journal` or `jobs` made after cav
-  started, a `sessions` directory that was removed and made again. cav never
-  removes a watch, and never adds a path that fsnotify adds by itself.
-  `NewWatcher` fails when it cannot watch `sessions/`, and cav then polls.
+- **`Watcher.Repair` runs before every refresh** and watches `sessions/`
+  again when that directory was removed and made again. cav never removes a
+  watch. `NewWatcher` fails when it cannot watch `sessions/`, and cav then
+  polls. What the stat check covers needs no repair: a file or directory that
+  is not there yet is checked from the moment it appears.
 - **A job is checked from the moment its worker shows in the records**, before
   the listing and the job files are read (`sessionSource.track`), and it stays
   checked after the worker ends, because claude still writes the last state
   then. It is dropped when its directory is gone.
-- **Slow first event.** fsnotify opens every new file in a watched directory,
-  and on this machine the first open of a new file can take 0.2 to 1.5s
-  (measured at load 6). Events queue behind it, so a change right after a new
-  record can show that much later. Tests wait up to 5s for an event.
+- **Speed.** A record's change shows after `list.minRefreshMs`. What the stat
+  check covers shows up to a second later. fsnotify opens every new record
+  before it reports the next event; that open took 0.2 to 1.5s on one day
+  (load 6 to 30, an endpoint scanner busy) and 0.5 to 2ms on another, so
+  tests wait up to 5s for an event.
 - **What neither part covers** shows at the next refresh, so up to
   `eventInterval` late: "N other cavs running", a worktree made outside cav,
   the retry after a failed git scan, and the job record of a session that had
@@ -639,9 +650,11 @@ visible at a glance.
       nothing. Meanwhile the process keeps `parkedJobId` in its record
       `~/.claude/sessions/<pid>.json` (read in the CLI's code, 2.1.332; not
       yet confirmed live). `parkedView` treats such a record as an open view
-      when the pid still is that process (`sameProcess`: the record's
+      when the pid still is that process (`sameStart`: the record's
       `procStart` equals `TZ=UTC ps -o lstart`), so a record left by a crash
-      does not pause auto-stop once the pid is gone or reused.
+      does not pause auto-stop once the pid is gone or reused. The `ps` that
+      tells is asked about cav too: when it gives no answer, `AttachTargets`
+      returns an error and nothing is stopped.
   - *In flight* = `state.json`'s `inFlight.tasks` (background shells,
     subagents, monitors and scheduled wakeups, all verified). `inFlight.queued`
     is **not** counted: it rests above zero on sessions that do nothing. A
@@ -751,7 +764,11 @@ visible at a glance.
   worker that is starting. The flag travels with the create it belongs to
   (`createdMsg.attach`), so a failed create arms nothing and a later `n`
   never attaches. The wait ends after `timeouts.commandMs` with a footer
-  note, and when the user opens the session by hand. Stepping out
+  note, and when the user opens the session by hand. The one-second tick
+  runs while `-a` waits and ends the wait on time; a worker that shows later
+  is not opened. The note also tells when the session runs but is hidden by
+  a filter or the directory selection, and when cav could not read the job
+  id that `claude --bg` printed. Stepping out
   lands back in cav with it highlighted. `-a` anywhere among the args; `-a`
   without `-n` exits 2. No initial-prompt flag — the session starts idle.)
 

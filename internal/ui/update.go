@@ -30,7 +30,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) needsTick() bool {
-	return m.status != "" || m.showPreview() || m.showsSeconds()
+	return m.status != "" || m.showPreview() || m.showsSeconds() || m.attachJob != ""
 }
 
 // showsSeconds reports whether a listed age still counts in seconds.
@@ -48,7 +48,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tickMsg:
 		m.ticking = false
 		m.expireStatus()
-		return m, m.reloadPreview()
+		return m, tea.Batch(m.reloadPreview(), m.openNew(time.Now()))
 
 	case tea.WindowSizeMsg:
 		if msg.Width != m.width || msg.Height != m.height { // re-render previews for the new size (live terminal view depends on both)
@@ -134,15 +134,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case createdMsg:
-		// A new session (n or N) is highlighted, not attached. It can be listed
-		// already: the refresh its files started may have come first.
-		m.status = "created " + msg.label
-		m.selectJobID = msg.jobID // "" if the id couldn't be parsed → just won't auto-select
-		if msg.attach && msg.jobID != "" {
-			m.attachJob, m.attachBy = msg.jobID, time.Now().Add(m.cfg.Timeouts.Command)
-		}
-		m.highlightNew()
-		return m, m.openNew(time.Now())
+		return m, m.handleCreated(msg)
 
 	case forkedMsg:
 		// Fork (F) or clone (C) created a new session continuing parentSID's
@@ -232,7 +224,8 @@ func (m *Model) handleRefresh(msg refreshResult) tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
-// adopt copies what a refresh found into the model.
+// adopt takes what a refresh found into the model: the sessions and their
+// state, and what follows from them alone (the first layout, names, hides).
 func (m *Model) adopt(msg refreshResult) {
 	m.all = msg.sessions
 	m.roster = msg.roster
@@ -288,6 +281,21 @@ func (m *Model) dropConfirmedStops() {
 	}
 }
 
+// handleCreated highlights a new session, and with `cav -n -a` also opens it.
+// It can be listed already: the refresh its files started may have come first.
+func (m *Model) handleCreated(msg createdMsg) tea.Cmd {
+	m.status = "created " + msg.label
+	m.selectJobID = msg.jobID // "" when the id could not be read: nothing to select
+	switch {
+	case msg.attach && msg.jobID == "":
+		m.status += ", but cav could not read its job id: not opened"
+	case msg.attach:
+		m.attachJob, m.attachBy = msg.jobID, time.Now().Add(m.cfg.Timeouts.Command)
+	}
+	m.highlightNew()
+	return m.openNew(time.Now())
+}
+
 // highlightNew moves the cursor to the new session once it is listed.
 func (m *Model) highlightNew() {
 	i := m.viewIndexByJobID(m.selectJobID)
@@ -301,22 +309,38 @@ func (m *Model) highlightNew() {
 // openNew opens the session `cav -n -a` made once its worker runs: before
 // that, opening it would respawn a worker that is starting. The wait has an end.
 func (m *Model) openNew(now time.Time) tea.Cmd {
-	if m.attachJob == "" {
+	job := m.attachJob
+	if job == "" {
 		return nil
-	}
-	if i := m.viewIndexByJobID(m.attachJob); i >= 0 && m.live[m.view[i].SessionID] {
-		m.attachJob = ""
-		if m.entered.At(m.view[i].SessionID) != 0 {
-			return nil // the user opened it by hand meanwhile
-		}
-		m.cursor = i
-		return m.openCurrent()
 	}
 	if now.After(m.attachBy) {
 		m.attachJob = ""
 		m.status = "the new session did not start in time: not opened (↵ opens it)"
+		if m.jobIsLive(job) {
+			m.status = "the new session runs, but it is not in this view: not opened"
+		}
+		return nil
 	}
-	return nil
+	i := m.viewIndexByJobID(job)
+	if i < 0 || !m.live[m.view[i].SessionID] {
+		return nil
+	}
+	m.attachJob = ""
+	if m.entered.At(m.view[i].SessionID) != 0 {
+		return nil // the user opened it by hand meanwhile
+	}
+	m.cursor = i
+	return m.openCurrent()
+}
+
+// jobIsLive reports whether the job is listed as live, in this view or not.
+func (m *Model) jobIsLive(jobID string) bool {
+	for i := range m.all {
+		if m.roster[m.all[i].SessionID] == jobID {
+			return m.live[m.all[i].SessionID]
+		}
+	}
+	return false
 }
 
 // reloadPreview reloads the shown preview once its interval has passed, and

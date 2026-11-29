@@ -257,6 +257,25 @@ func TestParseProcStarts(t *testing.T) {
 	}
 }
 
+// procStart returns when pid started, or "" when pid is not running.
+func procStart(pid int) string { return procStarts([]int{pid})[pid] }
+
+// When ps fails cav cannot tell whether the claude that parked a job still
+// runs. It must say so: "no view" would let auto-stop go on.
+func TestAttachTargetsCannotTellWhenPsFails(t *testing.T) {
+	me := os.Getpid()
+	stubProcStart(t, func(int) string { return "" })
+	home, _ := withAttachProcs(t, nil, procs("76300 claude attach 58f5b117"))
+	if got, err := AttachTargets(); err != nil || !reflect.DeepEqual(got, []string{"58f5b117"}) {
+		t.Fatalf("nothing parked: got %q, %v; want the attach, with no ps run to fail", got, err)
+	}
+
+	writeSessionFile(t, home, me, fmt.Sprintf(`{"pid":%d,"parkedJobId":"abcd0001"}`, me))
+	if got, err := AttachTargets(); err == nil || errors.Is(err, ErrAgentsView) {
+		t.Errorf("a parked job and no answer from ps: got %q, %v; want an error that is not a view", got, err)
+	}
+}
+
 // A record cav cannot read must not hide the view another process shows.
 func TestAttachTargetsSeesAViewNextToABadRecord(t *testing.T) {
 	me := os.Getpid()

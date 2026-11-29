@@ -273,8 +273,8 @@ func TestLiveSessionsChecksTheProcessesTogetherAndAgainAfterAWhile(t *testing.T)
 	}
 }
 
-// Workers start at different times, so their checks would come due one by
-// one. One due check must take all workers along, or ps runs once per worker.
+// Workers start at different times, so each would need its next check at
+// another moment. One check must cover all workers, or ps runs once per worker.
 func TestLiveSessionsChecksAllWorkersWhenOneIsDue(t *testing.T) {
 	home := sessionHome(t)
 	me, parent := os.Getpid(), os.Getppid()

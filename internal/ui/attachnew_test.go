@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	tea "github.com/charmbracelet/bubbletea"
+
 	"github.com/omeryahud/cav/internal/claude"
 	"github.com/omeryahud/cav/internal/config"
 )
@@ -17,6 +19,8 @@ func attachModel(t *testing.T) (m *Model, fresh string, listing func(live bool) 
 	t.Setenv("HOME", t.TempDir()) // opening a session may write the trust flag
 	t.Setenv("TMUX", "")
 	m = openModel(t, "aaa", "fresh")
+	m.refreshes = make(chan refreshResult)
+	close(m.refreshes) // the wait for the next refresh returns at once: see commands
 	fresh = m.all[1].SessionID
 	listing = func(live bool) refreshResult {
 		return refreshResult{sessions: m.all, roster: claude.Roster{fresh: "job1"},
@@ -28,50 +32,116 @@ func attachModel(t *testing.T) (m *Model, fresh string, listing func(live bool) 
 // opened reports whether cav opened the session: an open stamps the entry time.
 func opened(m *Model, sessionID string) bool { return m.entered.At(sessionID) != 0 }
 
+// commands counts the commands a handler returned: a batch holds several.
+func commands(cmd tea.Cmd) int {
+	if cmd == nil {
+		return 0
+	}
+	if batch, ok := cmd().(tea.BatchMsg); ok {
+		return len(batch)
+	}
+	return 1
+}
+
 // `cav -n -a`: the new session is highlighted when it is listed and opened
 // when its worker runs. Before that an open would respawn a starting worker.
 func TestAttachNewOpensTheSessionOnceItsWorkerRuns(t *testing.T) {
 	m, fresh, listing := attachModel(t)
 	m.Update(createdMsg{jobID: "job1", label: "fresh", attach: true})
-	m.Update(listing(false))
+	if _, cmd := m.update(listing(false)); commands(cmd) != 1 {
+		t.Fatalf("no worker yet: %d commands, want only the wait for the next refresh", commands(cmd))
+	}
 	if cur := m.current(); cur == nil || cur.SessionID != fresh || opened(m, fresh) || m.attachJob != "job1" {
 		t.Fatalf("no worker yet: cursor on %+v, opened = %v, waiting for %q; want it highlighted and still waiting", cur, opened(m, fresh), m.attachJob)
 	}
 
 	m.cursor = 0 // the user moved on meanwhile
-	m.Update(listing(true))
+	_, cmd := m.update(listing(true))
 	if cur := m.current(); !opened(m, fresh) || m.attachJob != "" || cur == nil || cur.SessionID != fresh {
 		t.Errorf("the worker runs: opened = %v, still waiting for %q, cursor on %+v; want the session opened", opened(m, fresh), m.attachJob, cur)
+	}
+	if commands(cmd) != 2 {
+		t.Errorf("the worker runs: %d commands, want the attach next to the wait for the next refresh", commands(cmd))
+	}
+}
+
+// The worker can run before `claude --bg` returns. No refresh is due then, so
+// the session must open when the create reports.
+func TestAttachNewOpensAtOnceWhenTheWorkerAlreadyRuns(t *testing.T) {
+	m, fresh, listing := attachModel(t)
+	m.Update(listing(true))
+	_, cmd := m.update(createdMsg{jobID: "job1", label: "fresh", attach: true})
+	if cur := m.current(); cmd == nil || !opened(m, fresh) || m.attachJob != "" || cur == nil || cur.SessionID != fresh {
+		t.Errorf("command = %v, opened = %v, waiting for %q, cursor on %+v; want the session opened at once", cmd != nil, opened(m, fresh), m.attachJob, cur)
 	}
 }
 
 // The same moments without -a only highlight.
 func TestANewSessionWithoutAttachIsOnlyHighlighted(t *testing.T) {
 	m, fresh, listing := attachModel(t)
-	m.Update(createdMsg{jobID: "job1", label: "fresh"})
 	m.Update(listing(true))
-	if cur := m.current(); cur == nil || cur.SessionID != fresh || opened(m, fresh) || m.attachJob != "" {
-		t.Errorf("cursor on %+v, opened = %v, waiting for %q; want it highlighted, not opened", cur, opened(m, fresh), m.attachJob)
+	_, cmd := m.update(createdMsg{jobID: "job1", label: "fresh"})
+	if cur := m.current(); cmd != nil || cur == nil || cur.SessionID != fresh || opened(m, fresh) || m.attachJob != "" {
+		t.Errorf("command = %v, cursor on %+v, opened = %v, waiting for %q; want it highlighted, not opened", cmd != nil, cur, opened(m, fresh), m.attachJob)
 	}
 }
 
 // A worker that never starts must not leave -a armed: a session made later
-// would then open by itself.
+// would then open by itself. The wait ends on the tick, with no refresh.
 func TestAttachNewGivesUpWhenTheWorkerDoesNotStart(t *testing.T) {
 	m, fresh, listing := attachModel(t)
 	m.Update(createdMsg{jobID: "job1", label: "fresh", attach: true})
 	if wait := time.Until(m.attachBy); wait <= 0 || wait > m.cfg.Timeouts.Command {
 		t.Fatalf("the wait ends in %v, want within timeouts.commandMs", wait)
 	}
+	m.Update(listing(false))
+	m.status = ""
+	if !m.needsTick() {
+		t.Fatal("the tick must run while -a waits: it is what ends the wait on time")
+	}
 
 	m.attachBy = time.Now().Add(-time.Second)
-	m.Update(listing(false))
+	m.Update(tickMsg{})
 	if m.attachJob != "" || opened(m, fresh) || !strings.Contains(m.status, "did not start") {
 		t.Errorf("after its time: waiting for %q, opened = %v, note %q; want it given up with a note", m.attachJob, opened(m, fresh), m.status)
 	}
 	m.Update(listing(true))
 	if opened(m, fresh) {
 		t.Error("a worker that comes after cav gave up must not open the session")
+	}
+}
+
+// The end of the wait counts also when the refresh that shows the worker is
+// the first thing after it: the user has moved on by then.
+func TestAttachNewDoesNotOpenAfterItsTime(t *testing.T) {
+	m, fresh, listing := attachModel(t)
+	m.Update(createdMsg{jobID: "job1", label: "fresh", attach: true})
+	m.attachBy = time.Now().Add(-time.Second)
+	m.Update(listing(true))
+	if opened(m, fresh) || m.attachJob != "" {
+		t.Errorf("a worker shown after the wait ended: opened = %v, waiting for %q; want neither", opened(m, fresh), m.attachJob)
+	}
+}
+
+// Two cases where -a cannot open the session. Each must say so.
+func TestAttachNewSaysWhyItDidNotOpen(t *testing.T) {
+	m, _, _ := attachModel(t)
+	m.Update(createdMsg{label: "fresh", attach: true}) // `claude --bg` printed no job id cav can read
+	if m.attachJob != "" || !strings.Contains(m.status, "could not read its job id") {
+		t.Errorf("no job id: waiting for %q, note %q; want nothing armed and a note", m.attachJob, m.status)
+	}
+
+	m, fresh, listing := attachModel(t)
+	m.Update(createdMsg{jobID: "job1", label: "fresh", attach: true})
+	m.filter = "aaa" // the new session runs, but the filter hides it
+	m.Update(listing(true))
+	if opened(m, fresh) {
+		t.Fatal("setup: a hidden session cannot be opened")
+	}
+	m.attachBy = time.Now().Add(-time.Second)
+	m.Update(tickMsg{})
+	if !strings.Contains(m.status, "not in this view") {
+		t.Errorf("hidden by a filter: note %q, want one that says the session runs but is not in this view", m.status)
 	}
 }
 
@@ -110,5 +180,23 @@ func TestAttachTravelsWithTheCreateItBelongsTo(t *testing.T) {
 		if !ok || msg.attach != attach {
 			t.Errorf("createCmd(attach %v) gave %+v, want a createdMsg that carries it", attach, msg)
 		}
+	}
+}
+
+// `cav -n x -a` starts the create with the flag. `cav` alone starts none.
+func TestStartupCreateCarriesTheAttachFlag(t *testing.T) {
+	m, _, _ := attachModel(t)
+	if m.startupCreate() != nil {
+		t.Fatal("no -n: there must be no create at startup")
+	}
+
+	fakeClaude(t)
+	m.initNewDir, m.initNewName, m.attachNew = t.TempDir(), "x", true
+	if msg, ok := m.startupCreate()().(createdMsg); !ok || !msg.attach || msg.label != "x" {
+		t.Errorf("startupCreate gave %+v, want the create of x with -a", msg)
+	}
+	m.attachNew = false
+	if msg, ok := m.startupCreate()().(createdMsg); !ok || msg.attach {
+		t.Errorf("without -a: startupCreate gave %+v, want no attach", msg)
 	}
 }

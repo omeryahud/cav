@@ -125,8 +125,8 @@ type (
 		id   string
 		text string // markdown rendered to ANSI at load time
 	}
-	// createdMsg follows a session create (n or N): the UI selects (highlights)
-	// the new session in the list once it appears, keyed by its job id.
+	// createdMsg follows a session create: the UI highlights the new session
+	// once it is listed, found by its job id.
 	createdMsg struct {
 		jobID  string
 		label  string
@@ -242,7 +242,7 @@ type Options struct {
 	Open      string // `cav -o <name>`: open that session on the first refresh
 	NewInDir  string // `cav -n`: create a session in this directory at startup
 	NewName   string // optional name for the -n session
-	AttachNew bool   // `-a`: attach to the -n session the moment it registers
+	AttachNew bool   // `-a`: open the -n session once its worker runs
 	LaunchDir string // where cav was started: focused in the dir pane, target of the . key
 }
 
@@ -289,18 +289,21 @@ func New(opts Options) (*Model, error) {
 	}, nil
 }
 
-// Init starts the background refresh loop and begins consuming its results —
-// plus, for `cav -n`, the session create (createdMsg then stashes the new job
-// id, and the refresh that first sees it highlights or attaches).
+// Init starts the background refresh loop and the wait for its results, and
+// for `cav -n` the session create.
 func (m *Model) Init() tea.Cmd {
 	m.refreshes = make(chan refreshResult)
 	m.act = newActivity()
 	go refreshLoop(nil, m.refreshes, m.cfg.List, m.act, m.launchDir, m.cfg.AutoStop.After > 0)
-	if m.initNewDir != "" {
-		return tea.Batch(waitRefresh(m.refreshes),
-			createCmd(m.initNewDir, m.initNewName, "", m.cfg.NewSession, m.cfg.Timeouts.Command, m.attachNew))
+	return tea.Batch(waitRefresh(m.refreshes), m.startupCreate())
+}
+
+// startupCreate is the create of `cav -n`, nil without it. `-a` goes with it.
+func (m *Model) startupCreate() tea.Cmd {
+	if m.initNewDir == "" {
+		return nil
 	}
-	return waitRefresh(m.refreshes)
+	return createCmd(m.initNewDir, m.initNewName, "", m.cfg.NewSession, m.cfg.Timeouts.Command, m.attachNew)
 }
 
 // ---- commands ----

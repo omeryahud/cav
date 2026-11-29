@@ -181,7 +181,7 @@ var verified = struct {
 }{checks: map[int]processCheck{}}
 
 // maxPID is above the largest pid of any system. A larger number in a record
-// is no pid: kill would cut it down to some other process's.
+// is no pid: kill reads only its low 32 bits, which can be another process.
 const maxPID = 1 << 22
 
 func running(pid int) bool {
@@ -235,7 +235,7 @@ func checkedLately(recs []sessionRecord) (live map[int]bool, due bool) {
 }
 
 // checkNow answers for every record from one ps run and remembers it, so the
-// workers come due together again. A pid ps does not list has ended.
+// next check is again one run for all. A pid ps does not list has ended.
 func checkNow(recs []sessionRecord, starts map[int]string, live map[int]bool) {
 	verified.Lock()
 	defer verified.Unlock()
@@ -246,7 +246,7 @@ func checkNow(recs []sessionRecord, starts map[int]string, live map[int]bool) {
 			delete(verified.checks, r.PID)
 			continue
 		}
-		same := r.ProcStart == "" || now == strings.Join(strings.Fields(r.ProcStart), " ")
+		same := sameStart(now, r.ProcStart)
 		live[r.PID] = same
 		verified.checks[r.PID] = processCheck{start: r.ProcStart, same: same, at: time.Now()}
 	}
