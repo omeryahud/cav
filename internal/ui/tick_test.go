@@ -7,6 +7,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/omeryahud/cav/internal/claude"
+	"github.com/omeryahud/cav/internal/seen"
 )
 
 // previewModel is a model with the preview pane open on its first session.
@@ -187,6 +188,15 @@ func TestAForkAlreadyListedIsHiddenUntilItHasItsName(t *testing.T) {
 	if cur := m.current(); len(m.view) != 2 || cur == nil || cur.SessionID != child {
 		t.Errorf("view = %d rows, cursor on %+v; want the fork shown and highlighted", len(m.view), cur)
 	}
+
+	// The fork is done now: a rename by the user must not hide it again.
+	if err := m.names.Set(child, "renamed"); err != nil {
+		t.Fatal(err)
+	}
+	m.recompute()
+	if len(m.view) != 2 {
+		t.Errorf("view = %d rows after a rename, want the fork still shown", len(m.view))
+	}
 }
 
 // A fork can also be listed under its typed name already. It is then done:
@@ -220,12 +230,20 @@ func TestAForkAlreadyListedUnderItsNameIsNotHiddenByARename(t *testing.T) {
 // A session's name is kept, so a refresh that lacks it does not blank the row
 // to the short id.
 func TestARefreshRemembersTheNames(t *testing.T) {
-	m := openModel(t, "deploy")
+	m := openModel(t, "deploy", "")
+	sid := m.all[0].SessionID
+	m.all[1].Name = m.all[1].Short() // a session with no name of its own
 	m.feedRefresh()
 	m.all[0].Name = "" // the daemon dropped the name from one listing
 	m.feedRefresh()
 	if got := m.displayName(m.all[0]); got != "deploy" {
 		t.Errorf("name after a refresh without it = %q, want the remembered one", got)
+	}
+	if got := seen.Load().Get(sid); got != "deploy" {
+		t.Errorf("name on disk = %q, want it saved for the next start", got)
+	}
+	if got := m.seen.Get(m.all[1].SessionID); got != "" {
+		t.Errorf("remembered %q for a session that only has its short id, want nothing", got)
 	}
 }
 

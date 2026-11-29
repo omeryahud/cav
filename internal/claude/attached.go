@@ -22,8 +22,9 @@ var ErrAgentsView = errors.New("a claude agents view is open")
 // claude shows the agents view inside itself.
 var errNoProcessCheck = errors.New("ps gave no answer")
 
-// psTimeout bounds one ps run: a ps that hangs must not hang the refresh loop.
-const psTimeout = 5 * time.Second
+// toolTimeout bounds one run of ps, pgrep or a git query: one that hangs
+// must not hang the refresh loop. Tests shorten it.
+var toolTimeout = 5 * time.Second
 
 // agentsViewSettle is how long a new `claude agents` process must last to
 // count as a view: ← in an attach passes through one until cav's watchdog ends it.
@@ -36,7 +37,9 @@ const procSep = "\x1e"
 // attachProcs lists this user's processes that have an `attach` or `agents`
 // argument, as "pid args" entries joined by procSep. Tests stub it.
 var attachProcs = func() ([]byte, error) {
-	out, err := exec.Command("pgrep", "-fl", "-U", strconv.Itoa(os.Getuid()), "-d", procSep, " (attach |agents)").Output()
+	ctx, cancel := context.WithTimeout(context.Background(), toolTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "pgrep", "-fl", "-U", strconv.Itoa(os.Getuid()), "-d", procSep, " (attach |agents)").Output()
 	var exit *exec.ExitError
 	if errors.As(err, &exit) && exit.ExitCode() == 1 {
 		return nil, nil // pgrep exits 1 when nothing matches
@@ -167,9 +170,8 @@ func agentsView(args []string) bool {
 	return false
 }
 
-// parkedView reports whether a claude shows the agents view inside itself: ←
-// in a plain claude parks the conversation and notes the job in its session
-// file. ok is false when ps gave no answer about those processes.
+// parkedView reports whether a claude shows the agents view inside itself (←
+// in a plain claude notes the parked job in its record). ok is false when ps failed.
 func parkedView() (parked, ok bool) {
 	recs, _ := readSessionRecords()
 	pids := []int{os.Getpid()} // cav too: when even cav is missing, ps has failed
@@ -200,11 +202,14 @@ var procStarts = func(pids []int) map[int]string {
 	for i, pid := range pids {
 		list[i] = strconv.Itoa(pid)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), psTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), toolTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "ps", "-o", "pid=,lstart=", "-p", strings.Join(list, ","))
 	cmd.Env = append(os.Environ(), "TZ=UTC", "LC_ALL=C")
 	out, _ := cmd.Output()
+	if ctx.Err() != nil {
+		return nil // a ps that was cut off gave no answer, not half of one
+	}
 	return parseProcStarts(string(out))
 }
 
@@ -223,7 +228,7 @@ func parseProcStarts(out string) map[int]string {
 }
 
 // sameStart reports whether a process that started at now is the one that
-// wrote a record with this start time. A record with none is taken as it is.
+// wrote a record with this start time. A record with no start time matches.
 func sameStart(now, recorded string) bool {
 	return recorded == "" || now == strings.Join(strings.Fields(recorded), " ")
 }

@@ -225,6 +225,7 @@ type Model struct {
 	prevAt        time.Time         // last preview (re)load time, to throttle background reloads
 
 	refreshes chan refreshResult // continuous background refresh results (see refreshLoop)
+	quit      chan struct{}      // closed to end the refresh loop (tests; cav itself just exits)
 	act       *activity          // last-keypress tracker driving the idle poll backoff
 
 	otherCavs  int // other cav processes seen by the last refresh (header warning)
@@ -294,7 +295,8 @@ func New(opts Options) (*Model, error) {
 func (m *Model) Init() tea.Cmd {
 	m.refreshes = make(chan refreshResult)
 	m.act = newActivity()
-	go refreshLoop(nil, m.refreshes, m.cfg.List, m.act, m.launchDir, m.cfg.AutoStop.After > 0)
+	m.quit = make(chan struct{})
+	go refreshLoop(m.quit, m.refreshes, m.cfg.List, m.act, m.launchDir, m.cfg.AutoStop.After > 0)
 	return tea.Batch(waitRefresh(m.refreshes), m.startupCreate())
 }
 
@@ -311,9 +313,7 @@ func (m *Model) startupCreate() tea.Cmd {
 // doRefresh merges the session sources. launchDir is resolved to its repo along
 // with the session cwds so the pane can show it even when it has no sessions.
 func doRefresh(src *sessionSource, launchDir string, watchAttached bool) refreshResult {
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer cancel()
-	live, fromRecords, listErr := src.list(ctx) // on an error, still show the durable on-disk jobs
+	live, fromRecords, listErr := src.list() // on an error, still show the durable on-disk jobs
 	// Wall clock only: the monotonic clock stands still while the laptop sleeps,
 	// which would hide a sleep from the age and gap checks in keepWatch.
 	at := time.Now().Round(0)
@@ -638,9 +638,11 @@ func (r *refresher) settle() bool {
 // biggest claude-related power draw measured on this machine. Shown as a
 // header warning so they get noticed and quit.
 func countOtherCavs() int {
-	out, err := exec.Command("pgrep", "-x", "cav").Output()
+	ctx, cancel := context.WithTimeout(context.Background(), listTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "pgrep", "-x", "cav").Output()
 	if err != nil {
-		return 0 // pgrep exits 1 when nothing matches
+		return 0 // pgrep exits 1 when nothing matches, and one that hangs is cut off
 	}
 	me := os.Getpid()
 	n := 0

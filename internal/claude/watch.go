@@ -1,6 +1,7 @@
 package claude
 
 import (
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -21,6 +22,8 @@ type Watcher struct {
 	fs       *fsnotify.Watcher
 	events   <-chan fsnotify.Event // fs.Events
 	errs     <-chan error          // fs.Errors
+	ticks    <-chan time.Time      // when the stat check runs
+	stop     func()                // ends the ticks
 	changed  chan struct{}
 	sessions string // the process records: written in place, so fsnotify follows them
 	jobs     string // the job directories
@@ -30,8 +33,8 @@ type Watcher struct {
 	mu        sync.Mutex
 	stamps    map[string]fileStamp // a file or a directory, and how it looked last
 	keep      map[string]bool      // checked even while it does not exist
-	records   string               // the names of the process records seen last
-	recordsAt fileStamp            // the records directory when the names were read
+	records   map[string]fileStamp // each process record, and how it looked last
+	recordsAt fileStamp            // the records directory when its names were read
 }
 
 // fileStamp tells one version of a file from the next. It is zero for no file.
@@ -58,6 +61,8 @@ func NewWatcher(extra ...string) (*Watcher, error) {
 		fs.Close()
 		return nil, err
 	}
+	ticker := time.NewTicker(statEvery)
+	w.ticks, w.stop = ticker.C, ticker.Stop
 	go w.run()
 	return w, nil
 }
@@ -85,7 +90,10 @@ func newWatcher(root string, extra []string) *Watcher {
 func (w *Watcher) Changed() <-chan struct{} { return w.changed }
 
 // Close stops the watch.
-func (w *Watcher) Close() { w.fs.Close() }
+func (w *Watcher) Close() {
+	w.fs.Close()
+	w.stop()
+}
 
 // TrackJobs also checks the records of these jobs. A job is checked until its
 // directory is gone: claude still writes the last state after the worker ends.
@@ -144,42 +152,44 @@ func exists(path string) bool {
 	return err == nil
 }
 
-// recordsChanged reports whether a process record came or went with no event:
-// fsnotify misses the end of a record that lived too short to be opened.
+// recordsChanged reports whether a process record came, went or changed with
+// no event. fsnotify loses a record that lived only a moment, and its name.
 func (w *Watcher) recordsChanged() bool {
-	if stampOf(w.sessions) == w.recordsAt {
-		return false
-	}
 	seen := w.records
-	w.readRecordNames()
-	return w.records != seen
+	if stampOf(w.sessions) != w.recordsAt {
+		w.readRecords() // a record came or went
+	} else {
+		w.records = make(map[string]fileStamp, len(seen))
+		for path := range seen {
+			w.records[path] = stampOf(path)
+		}
+	}
+	return !maps.Equal(seen, w.records)
 }
 
-// sawRecords notes the records that are there now. fsnotify just reported a
-// change of one, so the stat check must not report the same change again.
+// sawRecords notes how the records look now. It runs at the start, and when
+// fsnotify reports a record: the stat check must not report that change again.
 func (w *Watcher) sawRecords() {
 	w.mu.Lock()
-	w.readRecordNames()
+	w.readRecords()
 	w.mu.Unlock()
 }
 
-// readRecordNames takes the stamp first: a change between the two reads then
-// shows as a new stamp at the next look. Key files are left out.
-func (w *Watcher) readRecordNames() {
+// readRecords takes the directory's stamp first: a change between the two
+// reads then shows as a new stamp at the next look. Key files are left out.
+func (w *Watcher) readRecords() {
 	w.recordsAt = stampOf(w.sessions)
 	entries, _ := os.ReadDir(w.sessions)
-	var names []string
+	w.records = make(map[string]fileStamp, len(entries))
 	for _, e := range entries {
 		if strings.HasSuffix(e.Name(), ".json") {
-			names = append(names, e.Name())
+			path := filepath.Join(w.sessions, e.Name())
+			w.records[path] = stampOf(path)
 		}
 	}
-	w.records = strings.Join(names, "\n")
 }
 
 func (w *Watcher) run() {
-	tick := time.NewTicker(statEvery)
-	defer tick.Stop()
 	for {
 		select {
 		case ev, ok := <-w.events:
@@ -195,7 +205,7 @@ func (w *Watcher) run() {
 				return
 			}
 			w.notify() // an event may be lost: look again
-		case <-tick.C:
+		case <-w.ticks:
 			if w.filesChanged() {
 				w.notify()
 			}

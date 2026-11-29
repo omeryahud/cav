@@ -124,8 +124,11 @@ bulk of the work. Don't "simplify" back to a single source.
    `recheckProcess` (1 min), because a pid can go to another process. Both
    answers are remembered, "not the same process" too. When one worker needs
    a new check, all are checked in that run, so `ps` runs once a minute, not
-   once per worker. It has a time limit (`psTimeout`, 5s), so a `ps` that
-   hangs cannot hang the refresh loop. The same `ps` is asked about **cav
+   once per worker. `ps`, `pgrep` and the git queries each have a time limit
+   (`toolTimeout`, 5s): the refresh loop waits for them, so one that hangs
+   must be cut off, and it then counts as "cannot tell". `claude agents` has
+   its own limit (`listTimeout`, 8s), which starts after the records are read,
+   so a slow `ps` does not take time from it. The same `ps` is asked about **cav
    itself**: when cav is missing from the answer, `ps` failed and cav cannot
    tell (`ok = false`); when cav is listed, a pid `ps` leaves out has ended. A
    stale record must never be trusted because `ps` failed: auto-stop acts on
@@ -152,27 +155,31 @@ sessions but differ after branch/respawn (e.g. session `72cdfc0f` ↔ job
 which re-arms itself each time. **A refresh is driven by file events, not by a
 timer** (`claude.Watcher`): the refresh loop sleeps until the watcher reports
 a change, `r` is pressed, or `eventInterval` passes (`list.safetyPollMs`, 60s;
-`list.idleRefreshMs`, 10s, when auto-stop is on, because an attach leaves no
-file and auto-stop needs a steady scan). A keypress alone starts no refresh.
+`list.idleRefreshMs`, 10s, when auto-stop is on, because only a process scan
+tells who is attached, and auto-stop needs it steadily). A keypress alone
+starts no refresh.
 The watcher itself wakes once a second for its stat check, which starts no
 process. It has two parts:
 - **fsnotify (kqueue) only for the process records** in `sessions/`. A status
   change rewrites a record in place, cav wants it at once, and an in-place
   write is the one thing fsnotify follows well. It holds one open file per
-  entry of that directory (8 here).
+  entry of that directory (8 here). It only makes things faster: the stat
+  check below sees every change of a record too.
 - **A `stat` every second** (`statEvery`, `Watcher.filesChanged`) for all the
   rest: the job records `jobs/<id>/state.json` of the sessions that had a
   worker while this cav runs, `daemon/roster.json`, cav's own `unparked.json`
   (each replaced by a rename), and the directories `jobs/` and
   `daemon/attach-journal/` (a job or an attach comes or goes). A stamp is the
   inode, size and modification time; a directory's stamp moves when an entry
-  comes, goes or is replaced. The names of the records are checked this way
-  too (`recordsChanged`, only when the directory's stamp moved): fsnotify
-  misses the end of a record that lived too short to be opened. When
-  fsnotify does report a record, `sawRecords` notes the names first, so one
-  change starts one refresh. A key file lies next to each record: it is in
-  neither the names nor the events that count, so it can neither start a
-  refresh nor hide a record's end.
+  comes, goes or is replaced. The process records are checked this way too
+  (`recordsChanged`): each record by its stamp, and their names when the
+  directory's stamp moved. fsnotify can lose a record: its end, when it lived
+  too short to be opened, and all later changes under that file name, which
+  a new claude with the same pid uses again (reproduced: a status change
+  showed "idle" 15s later). When fsnotify does report a record, `sawRecords`
+  notes how the records look first, so one change starts one refresh. A key
+  file lies next to each record: it is in neither the records nor the events
+  that count, so it can neither start a refresh nor hide a record's end.
   ⚠️ Do not put any of these back under fsnotify. On kqueue it opens every
   file of a watched directory and loses the ones that are replaced by a
   rename or live only a moment, and each lost file stays open for good:
@@ -182,10 +189,10 @@ process. It has two parts:
   - The attach journal: an entry is replaced a few times, renamed to
     `*.claimed` and deleted within a moment. Four cavs that ran for an hour
     held 14, 9, 7 and 5 open files for 4 entries, about one per attach.
-  The stat check opens nothing but the records directory, and only when its
-  stamp moved. One thing stays: a record that lives under about half a
-  second (a worker that dies at start) can leave one open file inside
-  fsnotify. That is rare and inside the library.
+  The stat check opens nothing but the records directory, to read its names:
+  when its stamp moved, and on each record event. One thing stays: a record
+  that lives under about half a second (a worker that dies at start) can
+  leave one open file inside fsnotify. That is rare and inside the library.
 
 The details that matter:
 - **One write, one refresh.** After an event the loop waits
@@ -222,8 +229,9 @@ previous one and is not retried until the next safety interval. Measured on
 this machine: one `claude` start in 80s, where the polling build started one
 per refresh. A one-second UI tick (`tickMsg`, `needsTick`) does what a refresh
 used to do on time. It runs only while a footer note shows (it expires the
-note), the preview is open (it reloads it), or a listed age still counts in
-seconds (it redraws). The preview of a live session starts `claude logs`, so
+note), the preview is open (it reloads it), a listed age still counts in
+seconds (it redraws), or `cav -n -a` waits for its worker (it opens the
+session, or ends the wait). The preview of a live session starts `claude logs`, so
 `reloadPreview` never starts a load while one runs (`prevReq`, cleared when the
 load returns), and once the user is away (`list.idleAfterMs`) it reloads every
 `list.idleRefreshMs`, not every `preview.refreshMs`.
@@ -766,9 +774,12 @@ visible at a glance.
   never attaches. The wait ends after `timeouts.commandMs` with a footer
   note, and when the user opens the session by hand. The one-second tick
   runs while `-a` waits and ends the wait on time; a worker that shows later
-  is not opened. The note also tells when the session runs but is hidden by
-  a filter or the directory selection, and when cav could not read the job
-  id that `claude --bg` printed. Stepping out
+  is not opened. The note gives the reason (`notOpenedNote`): the session
+  did not start, started too late, or runs but is hidden by a filter or the
+  directory selection. It also tells when cav could not read the job id that
+  `claude --bg` printed. While a prompt is open (a confirm, a rename) the
+  open waits, so the keys meant for the prompt cannot go to the session.
+  Stepping out
   lands back in cav with it highlighted. `-a` anywhere among the args; `-a`
   without `-n` exits 2. No initial-prompt flag — the session starts idle.)
 

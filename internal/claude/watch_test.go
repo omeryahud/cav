@@ -59,19 +59,52 @@ func statWatcher(t *testing.T) (w *Watcher, root, state string) {
 	return w, root, state
 }
 
-// fedWatcher runs the watcher's loop on events the test feeds by hand, in
-// place of fsnotify's. The stat check runs for real.
-func fedWatcher(t *testing.T) (w *Watcher, root string, feed chan<- fsnotify.Event) {
+// fedWatcher runs the watcher's loop with no fsnotify and no clock: the test
+// feeds the events and the ticks of the stat check by hand.
+type fedWatcher struct {
+	*Watcher
+	root   string
+	events chan fsnotify.Event
+	ticks  chan time.Time
+}
+
+func newFedWatcher(t *testing.T) *fedWatcher {
 	t.Helper()
-	root = t.TempDir()
+	root := t.TempDir()
 	claudeDir(t, root)
-	fastStat(t)
-	events := make(chan fsnotify.Event)
-	w = newWatcher(root, nil)
-	w.events, w.errs = events, make(chan error)
-	go w.run()
-	t.Cleanup(func() { close(events) })
-	return w, root, events
+	f := &fedWatcher{Watcher: newWatcher(root, nil), root: root,
+		events: make(chan fsnotify.Event), ticks: make(chan time.Time)}
+	f.Watcher.events, f.Watcher.errs, f.Watcher.ticks = f.events, make(chan error), f.ticks
+	go f.run()
+	t.Cleanup(func() { close(f.events) })
+	return f
+}
+
+// done returns when the loop has handled all it was fed: the loop takes this
+// event, which is no change, only after it is through with the one before.
+func (f *fedWatcher) done() { f.events <- fsnotify.Event{Name: "sync", Op: fsnotify.Chmod} }
+
+// event feeds one fsnotify event and reports whether it gave a token.
+func (f *fedWatcher) event(path string, op fsnotify.Op) bool {
+	f.events <- fsnotify.Event{Name: path, Op: op}
+	f.done()
+	return f.token()
+}
+
+// check runs the stat check once and reports whether it gave a token.
+func (f *fedWatcher) check() bool {
+	f.ticks <- time.Now()
+	f.done()
+	return f.token()
+}
+
+func (f *fedWatcher) token() bool {
+	select {
+	case <-f.Changed():
+		return true
+	default:
+		return false
+	}
 }
 
 // changed waits for a token. The wait is long: a loaded machine is slow.
@@ -81,16 +114,6 @@ func changed(w *Watcher) bool {
 		return true
 	case <-time.After(5 * time.Second):
 		return false
-	}
-}
-
-// quiet reports whether no token comes during many runs of the stat check.
-func quiet(w *Watcher) bool {
-	select {
-	case <-w.Changed():
-		return false
-	case <-time.After(15 * statEvery):
-		return true
 	}
 }
 
@@ -289,46 +312,84 @@ func claudeJob(t *testing.T, root, id string) {
 // One change of a record must start one refresh: fsnotify reports it, so the
 // stat check must not report it a second time.
 func TestWatcherReportsARecordChangeOnce(t *testing.T) {
-	w, root, feed := fedWatcher(t)
-	record := filepath.Join(root, "sessions", "123.json")
-	if !quiet(w) {
+	f := newFedWatcher(t)
+	record := filepath.Join(f.root, "sessions", "123.json")
+	if f.check() {
 		t.Fatal("nothing changed since the start: the stat check must stay quiet")
 	}
 
-	write(t, record, "{}")
-	feed <- fsnotify.Event{Name: record, Op: fsnotify.Create}
-	if !changed(w) || !quiet(w) {
-		t.Error("a new record that fsnotify reported must give one token, not two")
-	}
-	remove(t, record)
-	feed <- fsnotify.Event{Name: record, Op: fsnotify.Remove}
-	if !changed(w) || !quiet(w) {
-		t.Error("a record's end that fsnotify reported must give one token, not two")
+	for _, step := range []struct {
+		name string
+		do   func()
+		op   fsnotify.Op
+	}{
+		{"a new record", func() { write(t, record, "{}") }, fsnotify.Create},
+		{"a record written in place", func() { write(t, record, `{"status":"idle"}`) }, fsnotify.Write},
+		{"a record's end", func() { remove(t, record) }, fsnotify.Remove},
+	} {
+		step.do()
+		if !f.event(record, step.op) || f.check() {
+			t.Errorf("%s that fsnotify reported must give one token, and none from the stat check", step.name)
+		}
 	}
 }
 
-// fsnotify misses the end of a record that lived too short to be opened. The
-// stat check sees it, also when the event of the key file next to it comes.
-func TestWatcherSeesARecordGoWithoutAnEvent(t *testing.T) {
-	w, root, feed := fedWatcher(t)
-	key := filepath.Join(root, "sessions", "123.abc.key")
-	record := filepath.Join(root, "sessions", "123.json")
+// fsnotify can lose a record: its end when it lived too short to be opened,
+// and all its changes when the name was seen before. The stat check sees both.
+func TestWatcherSeesARecordChangeWithoutAnEvent(t *testing.T) {
+	f := newFedWatcher(t)
+	key := filepath.Join(f.root, "sessions", "123.abc.key")
+	record := filepath.Join(f.root, "sessions", "123.json")
 	write(t, key, "k")
-	feed <- fsnotify.Event{Name: key, Op: fsnotify.Create}
-	if !quiet(w) {
+	if f.event(key, fsnotify.Create) || f.check() {
 		t.Error("a key file alone is no change")
 	}
-	write(t, record, "{}")
-	feed <- fsnotify.Event{Name: record, Op: fsnotify.Create}
-	if !changed(w) {
+	write(t, record, `{"status":"busy"}`)
+	if !f.event(record, fsnotify.Create) {
 		t.Fatal("setup: the new record must give a token")
 	}
 
+	write(t, record, `{"status":"idle","turn":2}`) // in place, and fsnotify says nothing
+	if !f.check() || f.check() {
+		t.Error("a record written in place with no event must count as a change, once")
+	}
 	remove(t, record) // no event for the record
 	remove(t, key)
-	feed <- fsnotify.Event{Name: key, Op: fsnotify.Remove}
-	if !changed(w) {
+	if f.event(key, fsnotify.Remove) {
+		t.Error("the end of a key file is no change")
+	}
+	if !f.check() {
 		t.Error("a record that goes with no event of its own must count as a change")
+	}
+}
+
+// What is not there when cav starts is checked all the same: `daemon/` and
+// cav's own config directory are made later on a new machine.
+func TestWatcherChecksWhatIsMadeLater(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "sessions"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	marks := filepath.Join(root, "config", "cav", "unparked.json")
+	w := newWatcher(root, []string{marks})
+	if w.filesChanged() {
+		t.Fatal("nothing is there yet: no change")
+	}
+
+	for name, path := range map[string]string{
+		"the attach journal":  filepath.Join(root, "daemon", "attach-journal", "gesture.json"),
+		"the roster":          filepath.Join(root, "daemon", "roster.json"),
+		"another cav's marks": marks,
+		"the list of jobs":    filepath.Join(root, "jobs", "aaaa0001"),
+	} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		w.filesChanged() // the new directory itself
+		write(t, path, "{}")
+		if !w.filesChanged() {
+			t.Errorf("%s was made after the start: a new entry in it must count as a change", name)
+		}
 	}
 }
 
@@ -346,6 +407,9 @@ func TestWatcherStartsQuietWithRecordsThere(t *testing.T) {
 func TestWatcherTellsWhenASessionChanges(t *testing.T) {
 	root, w := watchedHome(t)
 	w.TrackJobs([]string{"aaaa0001"})
+	if w.events == nil || w.errs == nil || w.ticks == nil {
+		t.Fatal("the watcher must read fsnotify's events and errors, and tick")
+	}
 
 	record := filepath.Join(root, "sessions", "123.json")
 	for _, path := range []string{
@@ -419,6 +483,9 @@ func TestWatcherLeaksNoOpenFiles(t *testing.T) {
 	settle(w)
 	if after := openFiles(t); after != before {
 		t.Errorf("open files went from %d to %d over 44 replaces and 30 attaches, want no change", before, after)
+	}
+	if got := w.fs.WatchList(); !slices.Equal(got, []string{filepath.Join(root, "sessions")}) {
+		t.Errorf("fsnotify watches %q, want only the process records", got)
 	}
 }
 

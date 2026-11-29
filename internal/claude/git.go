@@ -1,6 +1,7 @@
 package claude
 
 import (
+	"context"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -13,9 +14,12 @@ type Worktree struct {
 	Branch string
 }
 
-// execGit runs git in dir. It is a package variable so tests can stub it.
+// execGit runs a git query in dir, with a time limit: the refresh loop waits
+// for it. It is a package variable so tests can stub it.
 var execGit = func(dir string, args ...string) ([]byte, error) {
-	cmd := exec.Command("git", args...)
+	ctx, cancel := context.WithTimeout(context.Background(), toolTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
 	return cmd.Output()
 }

@@ -59,11 +59,10 @@ func TestSessionSourceStartsClaudeOnlyWhenNeeded(t *testing.T) {
 	stubLiveRecords(t, workers, true)
 	calls := stubLiveSessions(t, []claude.Session{{JobID: "nopr0001"}}, nil)
 	src := &sessionSource{safetyPoll: time.Hour}
-	ctx := context.Background()
 
 	list := func(step string, wantCalls int) []claude.Session {
 		t.Helper()
-		got, fromRecords, err := src.list(ctx)
+		got, fromRecords, err := src.list()
 		if err != nil || !fromRecords || *calls != wantCalls {
 			t.Fatalf("%s: err = %v, fromRecords = %v, claude runs = %d; want nil, true, %d", step, err, fromRecords, *calls, wantCalls)
 		}
@@ -99,14 +98,14 @@ func TestSessionSourceKeepsTheLastListingWhenClaudeFails(t *testing.T) {
 	stubLiveRecords(t, workers, true)
 	stubLiveSessions(t, []claude.Session{{JobID: "nopr0001"}}, nil)
 	src := &sessionSource{safetyPoll: time.Hour}
-	if _, _, err := src.list(context.Background()); err != nil {
+	if _, _, err := src.list(); err != nil {
 		t.Fatal(err)
 	}
 
 	calls := stubLiveSessions(t, nil, errors.New("timed out"))
 	stubLiveRecords(t, append(workers, worker("bbbb0001", "idle")), true)
 	for i := 0; i < 3; i++ {
-		got, fromRecords, err := src.list(context.Background())
+		got, fromRecords, err := src.list()
 		if err != nil || !fromRecords || len(got) != 3 {
 			t.Fatalf("try %d: got %q, fromRecords %v, err %v; want the two workers and the kept entry", i, jobsOf(got), fromRecords, err)
 		}
@@ -123,15 +122,37 @@ func TestSessionSourceFallsBackToClaude(t *testing.T) {
 	src := &sessionSource{safetyPoll: time.Hour}
 
 	for i := 1; i <= 2; i++ {
-		got, fromRecords, err := src.list(context.Background())
+		got, fromRecords, err := src.list()
 		if err != nil || fromRecords || len(got) != 1 || *calls != i {
 			t.Fatalf("refresh %d: got %q, fromRecords %v, err %v, runs %d", i, jobsOf(got), fromRecords, err, *calls)
 		}
 	}
 
 	stubLiveSessions(t, nil, errors.New("daemon down"))
-	if _, _, err := src.list(context.Background()); err == nil {
+	if _, _, err := src.list(); err == nil {
 		t.Error("with no records a failed listing must be reported")
+	}
+}
+
+// The CLI call has its time limit to itself. Reading the records first can
+// take seconds when ps is slow, and that must not come out of the call's time.
+func TestSessionSourceGivesTheListingItsFullTime(t *testing.T) {
+	origRecords, origList := liveRecords, liveSessions
+	t.Cleanup(func() { liveRecords, liveSessions = origRecords, origList })
+	liveRecords = func() ([]claude.Session, bool) {
+		time.Sleep(500 * time.Millisecond) // a slow ps
+		return nil, false
+	}
+	var left time.Duration
+	liveSessions = func(ctx context.Context) ([]claude.Session, error) {
+		deadline, _ := ctx.Deadline()
+		left = time.Until(deadline)
+		return nil, nil
+	}
+
+	(&sessionSource{}).list()
+	if left < listTimeout-250*time.Millisecond {
+		t.Errorf("the listing got %v of its %v: the slow read of the records came out of it", left.Round(time.Millisecond), listTimeout)
 	}
 }
 
@@ -143,7 +164,7 @@ func TestSessionSourcePollsTheCLIWithoutAWatcher(t *testing.T) {
 	src := &sessionSource{safetyPoll: time.Hour, polling: true}
 
 	for i := 1; i <= 2; i++ {
-		if _, fromRecords, err := src.list(context.Background()); err != nil || fromRecords || *calls != i {
+		if _, fromRecords, err := src.list(); err != nil || fromRecords || *calls != i {
 			t.Fatalf("refresh %d: fromRecords %v, err %v, claude runs %d; want a CLI listing each time", i, fromRecords, err, *calls)
 		}
 	}
@@ -158,7 +179,7 @@ func TestSessionSourceTracksTheWorkersBeforeItLists(t *testing.T) {
 	listedBefore := -1
 	src := &sessionSource{safetyPoll: time.Hour, track: func(jobs []string) { tracked, listedBefore = jobs, *calls }}
 
-	if _, _, err := src.list(context.Background()); err != nil {
+	if _, _, err := src.list(); err != nil {
 		t.Fatal(err)
 	}
 	if len(tracked) != 2 || tracked[0] != "aaaa0001" || tracked[1] != "bbbb0001" || listedBefore != 0 {

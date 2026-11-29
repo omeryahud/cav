@@ -32,10 +32,17 @@ func attachModel(t *testing.T) (m *Model, fresh string, listing func(live bool) 
 // opened reports whether cav opened the session: an open stamps the entry time.
 func opened(m *Model, sessionID string) bool { return m.entered.At(sessionID) != 0 }
 
-// commands counts the commands a handler returned: a batch holds several.
-func commands(cmd tea.Cmd) int {
+// commands counts the commands a handler returned: a batch holds several. It
+// runs a lone command, which returns at once only on a model from attachModel.
+func commands(t *testing.T, m *Model, cmd tea.Cmd) int {
+	t.Helper()
 	if cmd == nil {
 		return 0
+	}
+	select {
+	case <-m.refreshes:
+	default:
+		t.Fatal("commands needs a model from attachModel: a wait for the next refresh would hang")
 	}
 	if batch, ok := cmd().(tea.BatchMsg); ok {
 		return len(batch)
@@ -48,8 +55,11 @@ func commands(cmd tea.Cmd) int {
 func TestAttachNewOpensTheSessionOnceItsWorkerRuns(t *testing.T) {
 	m, fresh, listing := attachModel(t)
 	m.Update(createdMsg{jobID: "job1", label: "fresh", attach: true})
-	if _, cmd := m.update(listing(false)); commands(cmd) != 1 {
-		t.Fatalf("no worker yet: %d commands, want only the wait for the next refresh", commands(cmd))
+	if !strings.Contains(m.status, "created fresh") {
+		t.Errorf("note = %q, want it to name the new session", m.status)
+	}
+	if _, cmd := m.update(listing(false)); commands(t, m, cmd) != 1 {
+		t.Fatalf("no worker yet: %d commands, want only the wait for the next refresh", commands(t, m, cmd))
 	}
 	if cur := m.current(); cur == nil || cur.SessionID != fresh || opened(m, fresh) || m.attachJob != "job1" {
 		t.Fatalf("no worker yet: cursor on %+v, opened = %v, waiting for %q; want it highlighted and still waiting", cur, opened(m, fresh), m.attachJob)
@@ -60,8 +70,8 @@ func TestAttachNewOpensTheSessionOnceItsWorkerRuns(t *testing.T) {
 	if cur := m.current(); !opened(m, fresh) || m.attachJob != "" || cur == nil || cur.SessionID != fresh {
 		t.Errorf("the worker runs: opened = %v, still waiting for %q, cursor on %+v; want the session opened", opened(m, fresh), m.attachJob, cur)
 	}
-	if commands(cmd) != 2 {
-		t.Errorf("the worker runs: %d commands, want the attach next to the wait for the next refresh", commands(cmd))
+	if n := commands(t, m, cmd); n != 2 {
+		t.Errorf("the worker runs: %d commands, want the attach next to the wait for the next refresh", n)
 	}
 }
 
@@ -112,23 +122,34 @@ func TestAttachNewGivesUpWhenTheWorkerDoesNotStart(t *testing.T) {
 }
 
 // The end of the wait counts also when the refresh that shows the worker is
-// the first thing after it: the user has moved on by then.
+// the first thing after it: the user does something else by then.
 func TestAttachNewDoesNotOpenAfterItsTime(t *testing.T) {
 	m, fresh, listing := attachModel(t)
 	m.Update(createdMsg{jobID: "job1", label: "fresh", attach: true})
 	m.attachBy = time.Now().Add(-time.Second)
 	m.Update(listing(true))
-	if opened(m, fresh) || m.attachJob != "" {
-		t.Errorf("a worker shown after the wait ended: opened = %v, waiting for %q; want neither", opened(m, fresh), m.attachJob)
+	if opened(m, fresh) || m.attachJob != "" || !strings.Contains(m.status, "started too late") {
+		t.Errorf("a worker shown after the wait ended: opened = %v, waiting for %q, note %q; want it left closed, with a note", opened(m, fresh), m.attachJob, m.status)
 	}
 }
 
-// Two cases where -a cannot open the session. Each must say so.
+// When the wait ends with the session not opened, the note must give the
+// real reason, and say nothing when the user opened the session by hand.
 func TestAttachNewSaysWhyItDidNotOpen(t *testing.T) {
 	m, _, _ := attachModel(t)
 	m.Update(createdMsg{label: "fresh", attach: true}) // `claude --bg` printed no job id cav can read
 	if m.attachJob != "" || !strings.Contains(m.status, "could not read its job id") {
 		t.Errorf("no job id: waiting for %q, note %q; want nothing armed and a note", m.attachJob, m.status)
+	}
+
+	late := func(m *Model) {
+		m.attachBy = time.Now().Add(-time.Second)
+		m.Update(tickMsg{})
+	}
+	m, _, _ = attachModel(t)
+	m.Update(createdMsg{jobID: "job9", label: "lost", attach: true}) // never listed
+	if late(m); !strings.Contains(m.status, "did not start") {
+		t.Errorf("never listed: note %q, want one that says it did not start", m.status)
 	}
 
 	m, fresh, listing := attachModel(t)
@@ -138,10 +159,35 @@ func TestAttachNewSaysWhyItDidNotOpen(t *testing.T) {
 	if opened(m, fresh) {
 		t.Fatal("setup: a hidden session cannot be opened")
 	}
-	m.attachBy = time.Now().Add(-time.Second)
-	m.Update(tickMsg{})
-	if !strings.Contains(m.status, "not in this view") {
+	if late(m); !strings.Contains(m.status, "not in this view") {
 		t.Errorf("hidden by a filter: note %q, want one that says the session runs but is not in this view", m.status)
+	}
+
+	m, _, listing = attachModel(t)
+	m.Update(createdMsg{jobID: "job1", label: "fresh", attach: true})
+	m.Update(listing(false))
+	m.openCurrent() // by hand, and the user stays past the end of the wait
+	m.status = "← back from fresh"
+	if late(m); m.status != "← back from fresh" || m.attachJob != "" {
+		t.Errorf("opened by hand: note %q, waiting for %q; want the note left alone and the wait over", m.status, m.attachJob)
+	}
+}
+
+// A prompt that is open takes the keys. Opening the session under it would
+// send the `y` meant for the prompt into the session.
+func TestAttachNewWaitsWhileAPromptIsOpen(t *testing.T) {
+	m, fresh, listing := attachModel(t)
+	m.Update(createdMsg{jobID: "job1", label: "fresh", attach: true})
+	m.mode = modeConfirm
+	m.Update(listing(true))
+	if opened(m, fresh) || m.attachJob != "job1" {
+		t.Fatalf("a prompt is open: opened = %v, waiting for %q; want the open to wait", opened(m, fresh), m.attachJob)
+	}
+
+	m.mode = modeList
+	m.Update(tickMsg{})
+	if !opened(m, fresh) {
+		t.Error("the prompt is closed: the next tick must open the session")
 	}
 }
 
@@ -180,6 +226,31 @@ func TestAttachTravelsWithTheCreateItBelongsTo(t *testing.T) {
 		if !ok || msg.attach != attach {
 			t.Errorf("createCmd(attach %v) gave %+v, want a createdMsg that carries it", attach, msg)
 		}
+	}
+}
+
+// Init starts the refresh loop and, for `cav -n`, the create.
+func TestInitStartsTheLoopAndTheStartupCreate(t *testing.T) {
+	loopHome(t)
+	fakeClaude(t)
+	start := func(newDir string) (*Model, tea.Cmd) {
+		m := openModel(t, "aaa")
+		m.initNewDir, m.initNewName = newDir, "x"
+		cmd := m.Init()
+		t.Cleanup(func() { close(m.quit) })
+		return m, cmd
+	}
+
+	_, cmd := start("")
+	if cmd == nil {
+		t.Fatal("Init must wait for the first refresh")
+	}
+	if _, ok := cmd().(refreshResult); !ok {
+		t.Error("with no -n, Init returns only the wait for a refresh, and the loop must send one")
+	}
+	_, cmd = start(t.TempDir())
+	if batch, ok := cmd().(tea.BatchMsg); !ok || len(batch) != 2 {
+		t.Errorf("with -n, Init must return the wait for a refresh and the create, got %d commands", len(batch))
 	}
 }
 

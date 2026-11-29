@@ -14,11 +14,11 @@ import (
 )
 
 // tickMsg drives what must happen on time, not on a refresh: a footer note
-// expires, the preview of a live session reloads, an age in seconds counts.
+// expires, the preview reloads, an age in seconds counts, the `-a` wait ends.
 type tickMsg struct{}
 
 // Update is the bubbletea message handler. It keeps a one-second tick running
-// while the screen needs it: refreshes come only when files change.
+// while something needs it (needsTick): refreshes come only when files change.
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	model, cmd := m.update(msg)
 	if !m.ticking && m.needsTick() {
@@ -315,14 +315,14 @@ func (m *Model) openNew(now time.Time) tea.Cmd {
 	}
 	if now.After(m.attachBy) {
 		m.attachJob = ""
-		m.status = "the new session did not start in time: not opened (↵ opens it)"
-		if m.jobIsLive(job) {
-			m.status = "the new session runs, but it is not in this view: not opened"
+		if note := m.notOpenedNote(job); note != "" {
+			m.status = note
 		}
 		return nil
 	}
 	i := m.viewIndexByJobID(job)
-	if i < 0 || !m.live[m.view[i].SessionID] {
+	// A prompt that is open takes the keys: they must not go to the session.
+	if i < 0 || !m.live[m.view[i].SessionID] || m.mode != modeList {
 		return nil
 	}
 	m.attachJob = ""
@@ -333,14 +333,30 @@ func (m *Model) openNew(now time.Time) tea.Cmd {
 	return m.openCurrent()
 }
 
-// jobIsLive reports whether the job is listed as live, in this view or not.
-func (m *Model) jobIsLive(jobID string) bool {
+// notOpenedNote says why the `-a` wait ended with the session not opened. It
+// is empty when the user opened the session by hand.
+func (m *Model) notOpenedNote(jobID string) string {
+	sid, live := m.sessionOfJob(jobID)
+	switch {
+	case sid != "" && m.entered.At(sid) != 0:
+		return ""
+	case !live:
+		return "the new session did not start in time: not opened (↵ opens it)"
+	case m.viewIndexByJobID(jobID) < 0:
+		return "the new session runs, but it is not in this view: not opened"
+	default:
+		return "the new session started too late: not opened (↵ opens it)"
+	}
+}
+
+// sessionOfJob finds the job among all sessions, in this view or not.
+func (m *Model) sessionOfJob(jobID string) (sessionID string, live bool) {
 	for i := range m.all {
-		if m.roster[m.all[i].SessionID] == jobID {
-			return m.live[m.all[i].SessionID]
+		if sid := m.all[i].SessionID; m.roster[sid] == jobID {
+			return sid, m.live[sid]
 		}
 	}
-	return false
+	return "", false
 }
 
 // reloadPreview reloads the shown preview once its interval has passed, and

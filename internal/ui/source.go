@@ -10,6 +10,10 @@ import (
 	"github.com/omeryahud/cav/internal/config"
 )
 
+// listTimeout bounds one `claude agents --json`. The call has it to itself:
+// reading the records first can take seconds when ps is slow.
+const listTimeout = 8 * time.Second
+
 // Tests stub the readers of claude's process records.
 var (
 	liveRecords = claude.LiveSessions
@@ -30,8 +34,10 @@ type sessionSource struct {
 
 // list returns the sessions as `claude agents --json` lists them. fromRecords
 // tells that the live ones were read from the process records, with no CLI call.
-func (src *sessionSource) list(ctx context.Context) (sessions []claude.Session, fromRecords bool, err error) {
+func (src *sessionSource) list() (sessions []claude.Session, fromRecords bool, err error) {
 	workers, ok := liveRecords()
+	ctx, cancel := context.WithTimeout(context.Background(), listTimeout)
+	defer cancel()
 	if !ok || src.polling {
 		sessions, err = liveSessions(ctx)
 		return sessions, false, err
