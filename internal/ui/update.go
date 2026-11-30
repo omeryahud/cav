@@ -156,10 +156,12 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.KeyMsg:
 		onIt := m.cameFrom != "" && m.jobID(m.current()) == m.cameFrom
-		open := m.openSessions
+		open, waited := m.openSessions, m.selectJobID
 		model, cmd := m.handleKey(msg)
-		// A key that opened a session set cameFrom itself.
-		if m.openSessions == open && m.afterKey(onIt, msg.String()) {
+		// A key that opened a session set cameFrom itself, and a key that
+		// landed the highlight of that session (s) put the cursor on it.
+		landed := waited != "" && waited == m.cameFrom && m.selectJobID == "" && m.jobID(m.current()) == m.cameFrom
+		if m.openSessions == open && !landed && m.afterKey(onIt, msg.String()) {
 			cmd = tea.Batch(cmd, m.ensurePreview()) // the cursor went along: the preview too
 		}
 		return model, cmd
@@ -365,15 +367,21 @@ func (m *Model) waitFrom(at time.Time) time.Time {
 
 // highlightNew moves the cursor to the new session once the main window lists
 // it. It waits while a prompt is open, and gives up after a while: a late jump
-// would surprise. Only a job that is open from this cav (a resume) keeps it.
+// would surprise. A job that is open from this cav (a resume) has no limit
+// until it runs: a respawn can take long, and outside tmux cav stands still.
 func (m *Model) highlightNew(now time.Time) {
-	switch i := m.viewIndexByJobID(m.selectJobID); {
-	case m.selectJobID == "":
-	case now.After(m.selectBy) && m.openJobs[m.selectJobID] == 0:
-		m.selectJobID = ""
-	case i >= 0 && m.mode == modeList && !m.stoppedView:
+	if m.selectJobID == "" {
+		return
+	}
+	i := m.viewIndexByJobID(m.selectJobID)
+	_, runs := m.sessionOfJob(m.selectJobID)
+	late, open := now.After(m.selectBy), m.openJobs[m.selectJobID] > 0
+	switch {
+	case i >= 0 && m.mode == modeList && !m.stoppedView && (!late || open):
 		m.cursor, m.previewScroll, m.selectJobID = i, 0, ""
 		m.prevAt = time.Time{} // load the preview of the newly selected session now
+	case late && (!open || runs):
+		m.selectJobID = "" // also for an open one that runs: only a filter or a directory hides it
 	}
 }
 

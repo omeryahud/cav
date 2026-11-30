@@ -563,12 +563,15 @@ visible at a glance.
     The `selectJobID` highlight-on-appear mechanism belongs to create, fork
     and clone, which target new sessions, and to a resume from the stopped
     window: the main window does not list that session yet, so the cursor
-    goes to it when it shows there. The wait of a highlight does not run
-    out while its own job is open from this cav (`m.openJobs`), and starts
-    again at the step-out: a respawn can take long, and outside tmux cav
-    stands still for the whole attach. ⚠️ Only for that job: with a pane
-    open for hours, the highlight of any other new session must still give
-    up on time, or the cursor jumps to it much later. A highlight acts in
+    goes to it when it shows there. The wait of a highlight has no limit
+    while its own job is open from this cav (`m.openJobs`) and does not run
+    yet, and it starts again at the step-out: a respawn can take long, and
+    outside tmux cav stands still for the whole attach. Such a session gets
+    the cursor when it shows, however late. ⚠️ Only that job, and only
+    until it runs: with a pane open for hours, the highlight of any other
+    new session, and of a resumed one that runs but that a filter or the
+    directory selection hides, must give up on time, or the cursor jumps
+    much later. A highlight acts in
     the main window only (`s` back to it lands one that waited), and ends
     when the user opens that session by hand. The wait for a new session
     counts from when `claude --bg` returned (`createdMsg.at`, `waitFrom`),

@@ -198,6 +198,74 @@ func TestAResumeThatShowsLateKeepsItsHighlightWhileItIsOpen(t *testing.T) {
 	}
 }
 
+// A resume, then s to the stopped window before the session shows, then s
+// back once it runs: the key lands the highlight, and the cursor rule for the
+// resumed session must hold after it.
+func TestTheWindowKeyThatLandsTheHighlightKeepsTheRule(t *testing.T) {
+	m, old, fresh, listing := stoppedModel(t)
+	t.Setenv("TMUX", t.TempDir()+",1,0") // inside tmux: cav keeps running (the command is never run here)
+	m.cfg.Attach.TmuxScratch, m.cfg.Attach.TmuxStyle = true, "popup"
+	if _, cmd := m.Update(enterKey()); cmd == nil || m.selectJobID != "job1" {
+		t.Fatalf("setup: the resume should wait for job1, waits for %q", m.selectJobID)
+	}
+	m.Update(keys("s"))                   // back to the stopped window, before the session shows
+	m.Update(worksAbove(m, listing, old)) // the resumed one runs now: it is in the main window
+	if m.Update(keys("s")); m.cameFrom != "job1" {
+		t.Fatalf("s landed the highlight of the resumed session: came from %q, want the rule kept", m.cameFrom)
+	}
+	if cur := m.current(); cur == nil || cur.SessionID != fresh {
+		t.Fatalf("back in the main window the cursor is in row %d, want it on the resumed session", m.cursor)
+	}
+	m.Update(steppedOut("↩ resumed fresh", "job1"))
+	m.Update(worksAbove(m, listing, fresh)) // it works and sorts to the top
+	if cur := m.current(); cur == nil || cur.SessionID != fresh {
+		t.Errorf("the list was sorted again: cursor in row %d, want it with the resumed session", m.cursor)
+	}
+}
+
+// A resumed session that runs, and that only a filter hides, gives its
+// highlight up on time: an hour later, with its pane still open, clearing the
+// filter must not move the cursor.
+func TestAResumedSessionThatAFilterHidesGivesItsHighlightUp(t *testing.T) {
+	m, old, _, listing := stoppedModel(t)
+	t.Setenv("TMUX", t.TempDir()+",1,0")
+	m.cfg.Attach.TmuxScratch, m.cfg.Attach.TmuxStyle = true, "popup"
+	if _, cmd := m.Update(enterKey()); cmd == nil || m.selectJobID != "job1" {
+		t.Fatalf("setup: the resume should wait for job1, waits for %q", m.selectJobID)
+	}
+	m.filter = "aaa" // typed before the session shows: it hides the resumed one
+	m.recompute()
+	m.Update(worksAbove(m, listing, old))
+	m.selectBy = time.Now().Add(-time.Hour) // the pane stays open for an hour
+	if m.Update(tickMsg{}); m.selectJobID != "" {
+		t.Fatalf("the session runs and only a filter hides it: its highlight must give up on time, still waits for %q", m.selectJobID)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc}) // the filter is cleared
+	row := m.cursor
+	if m.Update(tickMsg{}); m.cursor != row {
+		t.Errorf("a tick an hour after the resume moved the cursor from row %d to row %d", row, m.cursor)
+	}
+}
+
+// A new session that shows only after its wait is over does not get the
+// cursor, and a key pressed while its highlight waits is a key like any other.
+func TestAHighlightThatIsLateDoesNotLand(t *testing.T) {
+	m, listed := threeModel(t)
+	m.Update(listed(2))
+	m.cursor = rowOf(m, "bbb")
+	m.Update(enterKey())
+	m.Update(steppedOut("← back from bbb", "job1"))
+	m.Update(createdMsg{jobID: "job2", label: "new"})
+	if m.Update(keys("k")); m.cameFrom != "" {
+		t.Errorf("the user moved off bbb while a highlight waits for another session: came from %q, want the rule ended", m.cameFrom)
+	}
+	row := m.cursor
+	m.selectBy = time.Now().Add(-time.Second)
+	if m.Update(listed(3)); m.cursor != row || curName(m) == "new" || m.selectJobID != "" {
+		t.Errorf("the new session shows after its time: cursor on %q, still waiting for %q; want the cursor left alone", curName(m), m.selectJobID)
+	}
+}
+
 // The message of a create that returned long ago (it waited behind an attach)
 // must not take the place of a highlight that still waits for a resumed session.
 func TestAnOldCreateLeavesAWaitingHighlightAlone(t *testing.T) {
@@ -295,6 +363,26 @@ func TestTheSortKeyTypedInTheFilterIsALetter(t *testing.T) {
 	}
 }
 
+// A job that is open twice from this cav (two panes) stays open until both
+// are left.
+func TestAJobOpenedTwiceStaysOpenUntilBothAreLeft(t *testing.T) {
+	m, _, listing := attachModel(t)
+	m.Update(listing(true))
+	m.cursor = 0
+	if a, b := m.openCurrent(), m.openCurrent(); a == nil || b == nil || m.openJobs["job0"] != 2 {
+		t.Fatalf("setup: both opens should start, open jobs %v", m.openJobs)
+	}
+	if m.Update(steppedOut("← back", "job0")); m.openJobs["job0"] != 1 {
+		t.Errorf("one of two left: open jobs %v, want the job still open once", m.openJobs)
+	}
+	if m.Update(steppedOut("← back", "job0")); len(m.openJobs) != 0 {
+		t.Errorf("both left: open jobs %v, want none", m.openJobs)
+	}
+	if m.Update(steppedOut("← back", "job0")); len(m.openJobs) != 0 || m.openSessions != 0 {
+		t.Errorf("a step-out with nothing open: open jobs %v, %d sessions; want nothing below zero", m.openJobs, m.openSessions)
+	}
+}
+
 // The highlight of a new session gives up on time also while another session
 // is open from this cav: a pane can stay open for hours, and a jump that late
 // would land under the user's next key.
@@ -304,7 +392,7 @@ func TestAHighlightGivesUpOnTimeWhileAnotherSessionIsOpen(t *testing.T) {
 		m.Update(listing(true))
 		m.cursor = 0
 		if how == "in a pane" {
-			m.openSessions = 1 // cav keeps running beside it
+			m.openSessions, m.openJobs = 1, map[string]int{"job0": 1} // cav keeps running beside it
 		} else if cmd := m.openCurrent(); cmd == nil || m.openJobs["job0"] != 1 {
 			t.Fatalf("setup: the open should hand the terminal over, open jobs %v", m.openJobs)
 		}
