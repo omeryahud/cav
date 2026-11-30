@@ -1007,7 +1007,7 @@ func TestTheRowHintNeverCutsTheAge(t *testing.T) {
 }
 
 func TestSteppedOutNamesTheJobThatWasLeft(t *testing.T) {
-	if msg := steppedOut("← back", "aaaa0001"); msg.note != "← back" || msg.leftJob != "aaaa0001" || msg.selectJob != "" {
+	if msg := steppedOut("← back", "aaaa0001"); msg.note != "← back" || msg.leftJob != "aaaa0001" {
 		t.Errorf("steppedOut = %+v", msg)
 	}
 }

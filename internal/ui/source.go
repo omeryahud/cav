@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -56,13 +57,13 @@ func (src *sessionSource) list() (sessions []claude.Session, fromRecords bool, e
 }
 
 // workerRuns reports whether the job has a worker process right now, by a
-// fresh look at the process records: the list can be one refresh behind.
-func workerRuns(jobID string) bool {
-	if jobID == "" {
-		return false
+// fresh look at the process records. known is false when they cannot tell.
+func workerRuns(jobID string) (runs, known bool) {
+	workers, ok := liveRecords()
+	if !ok || jobID == "" {
+		return false, false
 	}
-	_, ok := liveRecord(jobID)
-	return ok
+	return slices.ContainsFunc(workers, func(s claude.Session) bool { return s.JobID == jobID }), true
 }
 
 // workerKey names a worker set, to tell when a worker started or ended.

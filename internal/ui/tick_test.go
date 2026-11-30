@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -196,6 +197,25 @@ func TestAForkAlreadyListedIsHiddenUntilItHasItsName(t *testing.T) {
 	m.recompute()
 	if len(m.view) != 2 {
 		t.Errorf("view = %d rows after a rename, want the fork still shown", len(m.view))
+	}
+}
+
+// Hiding a fork takes a row out of the list. The cursor stays on its session.
+func TestHidingAForkKeepsTheCursorOnItsSession(t *testing.T) {
+	m := openModel(t, "parent", "parent", "yyy", "zzz")
+	child, mine := m.all[1].SessionID, m.all[2].SessionID
+	m.Update(refreshResult{sessions: m.all, roster: claude.Roster{child: "job2"},
+		states: map[string]string{}, live: map[string]bool{child: true}})
+	row := func(sid string) int {
+		return slices.IndexFunc(m.view, func(s claude.Session) bool { return s.SessionID == sid })
+	}
+	if m.cursor = row(mine); row(child) < 0 || row(child) > m.cursor || m.cursor == len(m.view)-1 {
+		t.Fatalf("setup: the fork must be listed above the cursor, and a row below it: rows %d and %d of %d", row(child), m.cursor, len(m.view))
+	}
+
+	m.Update(forkedMsg{childJobID: "job2", parentSID: m.all[0].SessionID, cloneName: "child"})
+	if cur := m.current(); row(child) >= 0 || cur == nil || cur.SessionID != mine {
+		t.Errorf("the fork was hidden: cursor on %+v, want it on the session it was on", cur)
 	}
 }
 

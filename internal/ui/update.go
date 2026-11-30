@@ -31,7 +31,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) needsTick() bool {
-	return m.status != "" || m.showPreview() || m.showsSeconds() || m.attachJob != "" || m.selectJobID != ""
+	return m.status != "" || m.showPreview() || m.showsSeconds() ||
+		m.attachJob != "" || m.selectJobID != "" || !m.autoOpenBy.IsZero() && m.autoOpen != ""
 }
 
 // showsSeconds reports whether a listed age still counts in seconds.
@@ -50,7 +51,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.ticking = false
 		m.expireStatus()
 		m.highlightNew(time.Now())
-		return m, tea.Batch(m.reloadPreview(), m.openNew(time.Now()))
+		return m, tea.Batch(m.reloadPreview(), m.openNew(time.Now()), m.openNamed(time.Now()))
 
 	case tea.WindowSizeMsg:
 		if msg.Width != m.width || msg.Height != m.height { // re-render previews for the new size (live terminal view depends on both)
@@ -89,9 +90,6 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.err = msg.err
 		} else if msg.note != "" {
 			m.status, m.err = msg.note, nil
-		}
-		if msg.selectJob != "" {
-			m.selectJobID, m.selectBy = msg.selectJob, time.Now().Add(m.cfg.Timeouts.Command)
 		}
 		if msg.leftJob != "" {
 			m.markInUse(msg.leftJob, time.Now())
@@ -142,7 +140,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.pendingClone[msg.childJobID] = msg.cloneName
 		m.selectJobID, m.selectBy = msg.childJobID, time.Now().Add(m.cfg.Timeouts.Command)
 		m.retireClones()
-		m.recompute() // hides a fork that is listed under its parent's name already
+		m.keepCursor(m.recompute) // hides a fork that is listed under its parent's name already
 		m.highlightNew(time.Now())
 		return m, nil
 
@@ -186,23 +184,18 @@ func (m *Model) retireClones() {
 // handleRefresh takes a refresh result into the model and starts what follows
 // from it: the next refresh, and an open, a preview load or an auto-stop round.
 func (m *Model) handleRefresh(msg refreshResult) tea.Cmd {
-	m.adopt(msg)
-	m.retireClones()
-	m.recompute()
+	m.keepCursor(func() {
+		m.adopt(msg)
+		m.retireClones()
+		m.recompute()
+	})
 	m.highlightNew(time.Now())
 	next := waitRefresh(m.refreshes)
 	if cmd := m.openNew(time.Now()); cmd != nil {
 		return tea.Batch(next, cmd)
 	}
-	// `cav -o <name>`: on the first refresh that has sessions, resolve the
-	// name and open the match, one shot, exactly as if ↵ was pressed on it.
-	// It waits while a prompt is open: the prompt's keys must not go to the session.
-	if m.autoOpen != "" && len(m.all) > 0 && m.mode == modeList {
-		name := m.autoOpen
-		m.autoOpen = ""
-		if cmd := m.openByName(name); cmd != nil {
-			return tea.Batch(next, cmd)
-		}
+	if cmd := m.openNamed(time.Now()); cmd != nil {
+		return tea.Batch(next, cmd)
 	}
 	cmds := []tea.Cmd{next}
 	if cmd := m.reloadPreview(); cmd != nil {
@@ -212,6 +205,21 @@ func (m *Model) handleRefresh(msg refreshResult) tea.Cmd {
 		cmds = append(cmds, cmd)
 	}
 	return tea.Batch(cmds...)
+}
+
+// keepCursor runs a change that can sort the list again, and puts the cursor
+// back on the session it was on: enter must open the session that is highlighted.
+func (m *Model) keepCursor(change func()) {
+	cur := m.current()
+	if cur == nil {
+		change()
+		return
+	}
+	sid := cur.SessionID
+	change()
+	if i := slices.IndexFunc(m.view, func(s claude.Session) bool { return s.SessionID == sid }); i >= 0 {
+		m.cursor = i
+	}
 }
 
 // adopt takes what a refresh found into the model: the sessions and their
@@ -336,6 +344,28 @@ func (m *Model) keepWorktreeChange() {
 	}
 }
 
+// openNamed opens the session `cav -o` named, as if enter was pressed on it.
+// It waits while the user's keys go elsewhere, and the wait has an end.
+func (m *Model) openNamed(now time.Time) tea.Cmd {
+	name := m.autoOpen
+	if name == "" || len(m.all) == 0 {
+		return nil
+	}
+	if m.autoOpenBy.IsZero() {
+		m.autoOpenBy = now.Add(m.cfg.Timeouts.Command)
+	}
+	switch {
+	case now.After(m.autoOpenBy):
+		m.autoOpen = ""
+		m.status = name + " was not opened: a prompt or another session was in the way"
+		return nil
+	case m.busyElsewhere():
+		return nil
+	}
+	m.autoOpen = ""
+	return m.openByName(name)
+}
+
 // openNew opens the session `cav -n -a` made once its worker runs: before
 // that, opening it would respawn a worker that is starting. The wait has an end.
 func (m *Model) openNew(now time.Time) tea.Cmd {
@@ -390,6 +420,16 @@ func (m *Model) notOpenedNote(jobID string) string {
 	default:
 		return "the new session started too late: not opened" + hint
 	}
+}
+
+// nameOf is the display name of a session by its id, in this view or not.
+func (m *Model) nameOf(sessionID string) string {
+	for i := range m.all {
+		if m.all[i].SessionID == sessionID {
+			return m.displayName(m.all[i])
+		}
+	}
+	return claude.Session{SessionID: sessionID}.Short()
 }
 
 // sessionOfJob finds the job among all sessions, in this view or not.
@@ -838,9 +878,13 @@ func (m *Model) openCurrent() tea.Cmd {
 }
 
 // hasWorker reports whether s can be attached as it is. The list can be one
-// refresh behind for a session that was just made, so the records are read too.
+// refresh behind (a session just made, a worker just stopped), so the process
+// records decide when they can tell.
 func (m *Model) hasWorker(s *claude.Session) bool {
-	return m.live[s.SessionID] || workerRuns(m.jobID(s))
+	if runs, known := workerRuns(m.jobID(s)); known {
+		return runs
+	}
+	return m.live[s.SessionID]
 }
 
 // whyNotOpen says why s cannot be opened now, "" when it can.
@@ -1197,6 +1241,9 @@ func (m *Model) handleNewProjectKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 // any other is marked dismissed. It sets the footer status and returns the stop
 // command when one is needed. Shared by the single d and the bulk D confirms.
 func (m *Model) removeOne(s claude.Session) tea.Cmd {
+	if m.auto.busy && m.jobID(&s) == m.auto.target {
+		m.auto.removed = true // the round must not keep it in the main pane
+	}
 	if m.unparked.Has(s.SessionID) {
 		if err := m.unparked.Remove(s.SessionID); err != nil {
 			m.err = err

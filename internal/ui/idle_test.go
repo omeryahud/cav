@@ -77,9 +77,9 @@ func TestGroupingFromConfig(t *testing.T) {
 	}
 }
 
-// Stepping out never moves the cursor: the exit watchers report the back-note
-// and the job that was left, with no selectJob. The targets here do not exist.
-func TestExitWatchersCarryNoSelectJob(t *testing.T) {
+// The exit watchers report the back-note and the job that was left. Nothing
+// in that message can move the cursor. The targets here do not exist.
+func TestExitWatchersNameTheJobThatWasLeft(t *testing.T) {
 	for name, cmd := range map[string]func() tea.Msg{
 		"pane":    watchPaneCmd("%99999", "aaaa0001", "back note"),
 		"scratch": watchScratchCmd("cav-scratch-nonexistent", "aaaa0001", "back note"),
@@ -88,8 +88,8 @@ func TestExitWatchersCarryNoSelectJob(t *testing.T) {
 		if !ok {
 			t.Fatalf("%s: watcher should resolve to an actionMsg", name)
 		}
-		if msg.selectJob != "" {
-			t.Errorf("%s: selectJob = %q, want empty", name, msg.selectJob)
+		if msg.note != "back note" {
+			t.Errorf("%s: note = %q, want the back note", name, msg.note)
 		}
 		if msg.leftJob != "aaaa0001" {
 			t.Errorf("%s: leftJob = %q, want the job that was left", name, msg.leftJob)

@@ -244,8 +244,8 @@ per refresh. A one-second UI tick (`tickMsg`, `needsTick`) does what a refresh
 used to do on time. It runs only while a footer note shows (it expires the
 note), the preview is open (it reloads it), a listed age still counts in
 seconds (it redraws), `cav -n -a` waits for its worker (it opens the
-session, or ends the wait), or a new session waits to be highlighted (see the
-create flows). The preview of a live session starts `claude logs`, so
+session, or ends the wait), a new session waits to be highlighted (see the
+create flows), or `cav -o` waits to open its session. The preview of a live session starts `claude logs`, so
 `reloadPreview` never starts a load while one runs (`prevReq`, cleared when the
 load returns), and once the user is away (`list.idleAfterMs`) it reloads every
 `list.idleRefreshMs`, not every `preview.refreshMs`.
@@ -369,9 +369,16 @@ visible at a glance.
   **A git that gives no answer changes nothing on the screen**: `Worktrees`
   reports it apart from "no worktrees" and `scanWorktrees` keeps the cached
   list (before, one slow git made the worktrees vanish and the selection fall
-  back to `all`). The git part of one refresh has a budget (`gitBudget`, 5s):
-  past it the refresh asks no more and shows what it knows, so a git that
-  hangs costs one wait per refresh, not one per directory.
+  back to `all`). A repo whose directory is gone has no worktrees: that is
+  an answer. Each half of the git scan of one refresh (`reposOf`,
+  `worktreesOf`) has a budget (`gitBudget`, 5s, `gitTimer`): past it that
+  half asks no more and shows what it knows, so a git that hangs costs one
+  wait per refresh, not one per directory. Directories cav has not asked
+  about yet come first, and the ones that gave an empty answer last, so one
+  directory where git hangs for good cannot keep new ones out of the tree.
+  When the budget ended before a new directory or repo was asked about
+  (`wtScanShort`), the next refresh comes after `scanRetry` (2s) at the
+  latest, and asks only about what is new.
   All git access is in `internal/claude/git.go` (`RepoRoot`, `MainRoot`,
   `Worktrees`, `DefaultBranch`, `BranchAt`, `AddWorktree`, `RemoveWorktree`);
   `execGit` is a package var the tests stub, with a real-git integration test
@@ -480,11 +487,14 @@ visible at a glance.
     the header shows `↑`/`↑↓`/`↓` for which way more content exists, and the offset
     resets to the bottom whenever the selected session changes.
 - **Open / resume** (`↵` or `→`) branches on whether the session has a **live
-  worker** (`hasWorker`: the `live` set from `doRefresh`, or a worker record
-  read at that moment, because the list can be one refresh behind for a
-  session that was just made, and a respawn would hit a worker that is
-  starting). It refuses with a note while an auto-stop round is stopping that
-  very session (`whyNotOpen`): the attach would be cut off under the user.
+  worker** (`hasWorker`). The process records are read at that moment and
+  decide when they can tell (`workerRuns`), because the list can be one
+  refresh behind both ways: a session that was just made (a respawn would hit
+  a worker that is starting) and a worker that was just stopped (a bare
+  attach fails with "No job matching"). Only when the records cannot tell
+  does the `live` set from `doRefresh` decide. It refuses with a note while
+  an auto-stop round is stopping that very session (`whyNotOpen`): the attach
+  would be cut off under the user.
   - **Inside tmux** (`$TMUX` set, `attach.tmuxScratch` on — the default), the
     attach opens in a **floating popup over cav** (`tmux display-popup -E`,
     titled with the session name, sized by `attach.popupWidth/Height`, env via
@@ -708,9 +718,10 @@ visible at a glance.
     the age, only with auto-stop on). The name column gives up width for the hint
     (`hintWidth`), and a row too narrow for the whole hint leaves it out.
   While a round runs, the user cannot open its target from this cav
-  (`m.auto.target`, see **Open / resume**), and `d` on it wins: the round's
-  keep-here mark is taken away again in `autoStopDone`, so the session ends in
-  the stopped window as the user asked.
+  (`m.auto.target`, see **Open / resume**), and `d` on it wins: `removeOne`
+  notes it (`m.auto.removed`) and `autoStopDone` then takes the round's
+  keep-here mark away again, however the round ended and whichever message
+  came first, so the session ends in the stopped window as the user asked.
   A round is started once per job: `stopping` blocks a repeat for
   `autoStopRetry` (1 min). Right before the stop `autoStopCmd` checks the
   target again (`recheck`): the job record must be unchanged since the
@@ -756,9 +767,13 @@ visible at a glance.
   under the typed name** (`pendingClone` jobId to wanted-name, checked by
   `hiddenPendingClone` in `recompute`, retired in the refresh handler once the
   name matches so a later `R`-rename can't re-hide it), then highlights it.
-- **Prompts and the cursor.** A refresh can move another session under the
-  cursor while a prompt is open. So `R` and `L` act on the session they were
-  started on (`m.editing`), like `d`, `x`, `F` and `C` (`m.pending`). The
+- **Prompts and the cursor.** The cursor is on a session, not on a row: a
+  refresh that sorts the list again (a status change moves a row to another
+  bucket) takes the cursor along (`keepCursor`, also when a fork is hidden),
+  so enter opens the session that was highlighted. Only when that session
+  left the view does the cursor stay on its row. `R` and `L` act on the
+  session they were started on (`m.editing`; the labels prompt names it),
+  like `d` and `x` (`m.pending`) and `F` and `C` (`m.newParent`). The
   highlight of a new session (`highlightNew`) waits while any prompt is open
   and is given up after `timeouts.commandMs`: enter in the filter opens the
   row under the cursor, and a jump minutes later could land just before a
@@ -801,8 +816,10 @@ visible at a glance.
 - **CLI:** `cav` (everything) · `cav <term>` (pre-filtered) · `cav -o <name>`
   (`--open`: resolve `<name>` against display names — renames included,
   case-insensitive; exact match, else unique prefix, else unique substring
-  (`resolveByName`), and **open that session** on the first refresh (the
-  next one when a prompt is open by then), exactly
+  (`resolveByName`), and **open that session** on the first refresh
+  (`openNamed`; when a prompt or another session is open by then, the
+  one-second tick opens it once nothing is in the way, and gives the open up
+  with a note after `timeouts.commandMs`), exactly
   like pressing `↵` on it: respawn if stopped, watchdog, title, and stepping
   out lands back in cav with it highlighted. No or many matches → the list
   opens with the filter pre-set to `<name>` and a status note, so you're one
@@ -822,7 +839,7 @@ visible at a glance.
   is not opened. The note gives the reason (`notOpenedNote`): the session
   did not show up, did not start, started too late, runs but is hidden by a
   filter or the directory selection, or a prompt or another session was open
-  the whole time. It names the enter key only when the cursor is on the
+  when the wait ended. It names the enter key only when the cursor is on the
   session, and tells when cav could not read the job id that `claude --bg`
   printed. While the user's keys go elsewhere (`busyElsewhere`) the open
   waits, so they cannot go to the new session.
@@ -971,6 +988,10 @@ trust skip does not apply to `--bg`, and only git workspaces hit the gate.)
 - `Date.now`-style nondeterminism is fine here (normal Go binary, not a sandbox).
 - Override the claude binary for testing with `$CLAUDE_BIN` (it wins over
   `config.json`'s `claudeBin`, so a one-off override needs no file edit).
+- Tests never touch real state: `TestMain` in `internal/ui` and
+  `internal/claude` points `HOME` and `CLAUDE_BIN` at paths that do not
+  exist and clears `XDG_CONFIG_HOME` (the ui one also hides the real tmux
+  server). A test that needs a home or a claude makes its own.
 - Tunables belong in `internal/config`, not as new constants — and their
   defaults must preserve current behavior, since a missing config.json is
   expected to render identically.

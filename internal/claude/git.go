@@ -2,6 +2,8 @@ package claude
 
 import (
 	"errors"
+	"io/fs"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -55,7 +57,8 @@ func MainRoot(cwd string) string {
 func Worktrees(repoRoot string) (wts []Worktree, ok bool) {
 	out, err := execGit(repoRoot, "worktree", "list", "--porcelain")
 	if err != nil {
-		return nil, false
+		_, gone := os.Stat(repoRoot)
+		return nil, errors.Is(gone, fs.ErrNotExist) // a repo that is gone has none: that is an answer
 	}
 	var cur Worktree
 	flush := func() {

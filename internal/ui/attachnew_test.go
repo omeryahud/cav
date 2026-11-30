@@ -328,10 +328,10 @@ func TestInitStartsTheLoopAndTheStartupCreate(t *testing.T) {
 	if _, ok := first.repoOf[m.launchDir]; !ok {
 		t.Error("the loop must look up the launch directory's repo")
 	}
-	before := listings.Load()
+	// The loop hands over its second refresh only after it listed for it.
 	waitRefresh(m.refreshes)()
-	if listings.Load() == before {
-		t.Error("the loop must run with the model's list settings: this one lists at every refresh")
+	if n := listings.Load(); n < 2 {
+		t.Errorf("%d listings for two refreshes: the loop must run with the model's list settings, and this one lists at every refresh", n)
 	}
 
 	stop()

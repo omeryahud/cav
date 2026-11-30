@@ -119,8 +119,10 @@ func TestSessionSourceKeepsTheLastListingWhenClaudeFails(t *testing.T) {
 // The records tell, so enter attaches and does not respawn a starting worker.
 func TestWorkerRunsLooksAtTheRecordsNow(t *testing.T) {
 	stubLiveRecords(t, []claude.Session{worker("aaaa0001", "busy")}, true)
-	if !workerRuns("aaaa0001") || workerRuns("bbbb0001") || workerRuns("") {
-		t.Error("workerRuns must be true for the job with a record, and only for it")
+	for job, want := range map[string][2]bool{"aaaa0001": {true, true}, "bbbb0001": {false, true}, "": {false, false}} {
+		if runs, known := workerRuns(job); runs != want[0] || known != want[1] {
+			t.Errorf("workerRuns(%q) = %v, %v; want %v", job, runs, known, want)
+		}
 	}
 
 	m := openModel(t, "fresh")
@@ -129,13 +131,19 @@ func TestWorkerRunsLooksAtTheRecordsNow(t *testing.T) {
 	if !m.hasWorker(&fresh) {
 		t.Error("a session with a worker record must count as live before the list shows it")
 	}
+	// The list can be behind the other way too: a worker that was just stopped.
 	m.roster[fresh.SessionID] = "bbbb0001"
-	if m.hasWorker(&fresh) {
-		t.Error("a session with no record and not in the live set has no worker")
-	}
 	m.live[fresh.SessionID] = true
+	if m.hasWorker(&fresh) {
+		t.Error("the records show no worker: the open must respawn, whatever the list says")
+	}
+
+	stubLiveRecords(t, nil, false) // the records cannot tell (an older claude)
 	if !m.hasWorker(&fresh) {
-		t.Error("a session in the live set counts as live")
+		t.Error("with no records the list decides: it shows a worker")
+	}
+	if m.live[fresh.SessionID] = false; m.hasWorker(&fresh) {
+		t.Error("with no records the list decides: it shows no worker")
 	}
 }
 

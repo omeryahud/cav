@@ -2,6 +2,7 @@ package claude
 
 import (
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -105,7 +106,16 @@ func TestDefaultBranch(t *testing.T) {
 	if b, ok := DefaultBranch("/r"); ok || asked != 1 {
 		t.Errorf("git cut off: got %q, %v after %d git runs; want no answer after one run", b, ok, asked)
 	}
-	if wts, ok := Worktrees("/r"); ok || wts != nil {
+	if wts, ok := Worktrees(t.TempDir()); ok || wts != nil {
 		t.Errorf("git cut off: Worktrees = %v, %v; want no answer, which is not \"no worktrees\"", wts, ok)
+	}
+
+	// git fails in a repo that is there: no answer. In one that is gone: none.
+	withGit(t, func(string, []string) ([]byte, error) { return nil, errors.New("exit status 128") })
+	if _, ok := Worktrees(t.TempDir()); ok {
+		t.Error("git failed in a directory that exists: that is no answer")
+	}
+	if wts, ok := Worktrees(filepath.Join(t.TempDir(), "gone")); !ok || wts != nil {
+		t.Errorf("the repo is gone: Worktrees = %v, %v; want none, and that is an answer", wts, ok)
 	}
 }

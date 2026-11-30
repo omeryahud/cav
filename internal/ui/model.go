@@ -111,10 +111,9 @@ type (
 	}
 	errMsg    struct{ err error }
 	actionMsg struct {
-		note      string
-		err       error
-		selectJob string // job id to highlight once it next appears (create/fork/clone only; step-out never moves the cursor)
-		leftJob   string // job id the user just stepped out of (starts its auto-stop window again)
+		note    string
+		err     error
+		leftJob string // job id the user just stepped out of (starts its auto-stop window again)
 	}
 	searchDoneMsg struct {
 		q   string
@@ -217,6 +216,7 @@ type Model struct {
 	pendingDir     string                       // cwd whose whole directory is awaiting bulk-remove confirmation (D)
 	pendingWT      dirNode                      // linked worktree awaiting delete confirmation (X); path "" = none
 	autoOpen       string                       // session name from `cav -o`; opened on the first refresh that resolves it
+	autoOpenBy     time.Time                    // when cav stops waiting to open it
 	initNewDir     string                       // `cav -n`: create a session here at startup ("" = off)
 	initNewName    string                       // optional name for the -n session
 	attachNew      bool                         // `-a`: the -n create carries it to its createdMsg
@@ -449,8 +449,16 @@ var (
 	defaultBranchFn = claude.DefaultBranch
 )
 
-// gitBudget is how long the git part of one refresh may take. Tests shorten it.
+// gitBudget is how long each half of the git scan of one refresh may take.
+// Tests shorten it.
 var gitBudget = 5 * time.Second
+
+// wtScanShort: the last scan ran out of budget and the tree can lack rows, so
+// the next refresh comes after scanRetry, which is before the next full scan.
+var (
+	wtScanShort bool
+	scanRetry   = 2 * time.Second
+)
 
 // rescanWorktrees asks the next refresh for a full worktree scan: W or X
 // changed the worktrees.
@@ -472,39 +480,61 @@ func scanWorktrees(cwds []string) (map[string]string, map[string][]claude.Worktr
 	if full {
 		wtScanAt = time.Now()
 	}
-	// A git that hangs costs its time limit per call. Past the budget this
-	// refresh asks no more and shows what cav knows.
-	start := time.Now()
-	late := func() bool { return time.Since(start) > gitBudget }
-	repoOf := reposOf(cwds, full, late)
-	wtCache = worktreesOf(repoOf, full, late)
+	repoOf, short := reposOf(cwds, full, gitTimer())
+	wts, alsoShort := worktreesOf(repoOf, full, gitTimer())
+	wtCache, wtScanShort = wts, short || alsoShort
 	return repoOf, maps.Clone(wtCache) // the model changes its copy on W and X
 }
 
+// gitTimer tells when one half of the git scan has used its budget: past it
+// that half asks no more. Each half has its own, so neither starves the other.
+func gitTimer() (late func() bool) {
+	start := time.Now()
+	return func() bool { return time.Since(start) > gitBudget }
+}
+
 // reposOf maps each cwd to its repo's main checkout, so all worktrees of a
-// repo group together. It is "" for a cwd that is in no repo.
-func reposOf(cwds []string, full bool, late func() bool) map[string]string {
-	repoOf := map[string]string{}
+// repo group together. It is "" for a cwd that is in no repo. short tells
+// that the budget ended before every new cwd was asked about.
+func reposOf(cwds []string, full bool, late func() bool) (repoOf map[string]string, short bool) {
+	var again []string
 	for _, cwd := range cwds {
-		r, ok := cwdRepoCache[cwd]
-		// An empty answer can be a git that failed for a moment (right after a
-		// laptop restart), so a full scan asks again.
-		if (!ok || (r == "" && full)) && !late() {
-			r = mainRootFn(cwd)
-			cwdRepoCache[cwd] = r
+		switch r, known := cwdRepoCache[cwd]; {
+		case !known && late():
+			short = true
+		case !known:
+			cwdRepoCache[cwd] = mainRootFn(cwd)
+		case r == "" && full:
+			// An empty answer can be a git that failed for a moment (right
+			// after a laptop restart), so a full scan asks again.
+			again = append(again, cwd)
 		}
-		repoOf[cwd] = r
 	}
-	return repoOf
+	// Asked last: one of these can be a directory where git hangs for good.
+	for _, cwd := range again {
+		if !late() {
+			cwdRepoCache[cwd] = mainRootFn(cwd)
+		}
+	}
+	repoOf = make(map[string]string, len(cwds))
+	for _, cwd := range cwds {
+		repoOf[cwd] = cwdRepoCache[cwd]
+	}
+	return repoOf, short
 }
 
 // worktreesOf lists the worktrees of each repo. No answer from git is not "no
-// worktrees": the ones cav knows are kept.
-func worktreesOf(repoOf map[string]string, full bool, late func() bool) map[string][]claude.Worktree {
-	out := map[string][]claude.Worktree{}
+// worktrees": the ones cav knows are kept. short tells that the budget ended
+// before every new repo was asked about.
+func worktreesOf(repoOf map[string]string, full bool, late func() bool) (out map[string][]claude.Worktree, short bool) {
+	out = map[string][]claude.Worktree{}
 	for _, r := range slices.Compact(slices.Sorted(maps.Values(repoOf))) {
 		cached, known := wtCache[r]
-		if r != "" && (full || !known) && !late() {
+		ask := r != "" && (full || !known)
+		if ask && late() {
+			ask, short = false, short || !known
+		}
+		if ask {
 			if wts, ok := worktreesFn(r); ok {
 				out[r] = wts
 				continue
@@ -514,7 +544,7 @@ func worktreesOf(repoOf map[string]string, full bool, late func() bool) map[stri
 			out[r] = cached
 		}
 	}
-	return out
+	return out, short
 }
 
 // activity tracks the last user input, shared between the update loop (which
@@ -632,6 +662,9 @@ func (r *refresher) closeWatch() {
 func (r *refresher) wait(events bool) bool {
 	var key <-chan struct{} // stays nil, so never ready, in event mode
 	every := eventInterval(r.l, r.watchAttached)
+	if wtScanShort {
+		every = min(every, scanRetry)
+	}
 	if !events {
 		if every = r.pollDelay(); every == 0 {
 			return true

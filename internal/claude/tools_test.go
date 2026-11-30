@@ -32,16 +32,17 @@ func slowTools(t *testing.T, script string) {
 // A tool that is cut off gave no answer. One that fails gave one, and one
 // that ends well gave all of it, also when a child keeps the output open.
 func TestRunToolTellsACutOffFromAnAnswer(t *testing.T) {
-	slowTools(t, "exec sleep 30")
+	slowTools(t, "exec sleep 12")
 	if _, err := runTool("", nil, "git"); !errors.Is(err, errToolCutOff) {
 		t.Errorf("a tool that hangs: err = %v, want errToolCutOff", err)
 	}
 	slowTools(t, "exit 3")
+	toolTimeout = 20 * time.Second // a script can take long to start on a loaded machine
 	if _, err := runTool("", nil, "git"); err == nil || errors.Is(err, errToolCutOff) {
 		t.Errorf("a tool that fails: err = %v, want its own error", err)
 	}
 
-	slowTools(t, "sleep 30 &\necho done")
+	slowTools(t, "sleep 12 &\necho done")
 	toolTimeout = 20 * time.Second // the answer must not wait for this
 	start := time.Now()
 	out, err := runTool("", nil, "git")
@@ -59,7 +60,7 @@ func TestAClaudeChildThatKeepsTheOutputOpenDoesNotHoldCav(t *testing.T) {
 	t.Cleanup(func() { leftOpen = orig })
 	fake := filepath.Join(t.TempDir(), "claude")
 	script := `#!/bin/sh
-sleep 30 &
+sleep 12 &
 case "$1" in
 agents) echo '[]' ;;
 stop) ;;
@@ -96,6 +97,28 @@ esac
 	}
 }
 
+// pgrep ends with 1 when no process matched. That is an answer: "none". Any
+// other failure is no answer, or auto-stop would take "cannot tell" for "no attach".
+func TestPgrepThatMatchesNothingIsAnAnswer(t *testing.T) {
+	slowTools(t, "exit 1")
+	toolTimeout = 20 * time.Second
+	if procs, err := attachProcs(); err != nil || len(procs) != 0 {
+		t.Errorf("pgrep matched nothing: attachProcs = %v, %v; want none and no error", procs, err)
+	}
+	if n, ok := OtherCavs(); !ok || n != 0 {
+		t.Errorf("pgrep matched nothing: OtherCavs = %d, %v; want 0, true", n, ok)
+	}
+
+	slowTools(t, "exit 2")
+	toolTimeout = 20 * time.Second
+	if _, err := attachProcs(); err == nil {
+		t.Error("pgrep failed: attachProcs must report an error")
+	}
+	if _, ok := OtherCavs(); ok {
+		t.Error("pgrep failed: OtherCavs must give no answer")
+	}
+}
+
 func TestCountOthers(t *testing.T) {
 	for _, tc := range []struct {
 		pids string
@@ -118,9 +141,9 @@ func TestCountOthers(t *testing.T) {
 func TestAToolThatHangsIsCutOff(t *testing.T) {
 	me := os.Getpid()
 	for kind, script := range map[string]string{
-		"hangs":                      "exec sleep 30",
-		"hangs in a child process":   "sleep 30\necho late", // the kill ends the script, not the sleep
-		"prints a line, then hangs":  fmt.Sprintf("echo '%d Thu Nov 26 10:00:00 2026'\nexec sleep 30", me),
+		"hangs":                      "exec sleep 12",
+		"hangs in a child process":   "sleep 12\necho late", // the kill ends the script, not the sleep
+		"prints a line, then hangs":  fmt.Sprintf("echo '%d Thu Nov 26 10:00:00 2026'\nexec sleep 12", me),
 		"prints cav, then is killed": fmt.Sprintf("echo '%d Thu Nov 26 10:00:00 2026'\nkill -9 $$", me),
 	} {
 		slowTools(t, script)
