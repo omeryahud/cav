@@ -145,8 +145,12 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.KeyMsg:
-		m.cameFrom = "" // the user moves in the list by hand now
-		return m.handleKey(msg)
+		onIt := m.cameFrom != "" && m.jobID(m.current()) == m.cameFrom
+		model, cmd := m.handleKey(msg)
+		if onIt && m.jobID(m.current()) != m.cameFrom {
+			m.cameFrom = "" // the user moved the cursor off it
+		}
+		return model, cmd
 	}
 
 	// Non-key messages while typing (e.g. cursor blink) go to the input.
@@ -192,7 +196,7 @@ func (m *Model) handleRefresh(msg refreshResult) tea.Cmd {
 	}
 	// The session the user opened last keeps the cursor when the list is
 	// sorted again: enter must go back into it. Any other row stays a row.
-	if cur := m.current(); cur != nil && cur.SessionID == m.cameFrom {
+	if m.cameFrom != "" && m.jobID(m.current()) == m.cameFrom {
 		m.keepCursor(take)
 	} else {
 		take()
@@ -226,12 +230,11 @@ func (m *Model) keepCursor(change func()) {
 		change()
 		return
 	}
-	sid, wasStopped := cur.SessionID, m.statusOf(*cur) == "stopped"
+	sid, job := cur.SessionID, m.jobID(cur)
 	change()
-	i := slices.IndexFunc(m.view, func(s claude.Session) bool { return s.SessionID == sid })
-	// A session that was stopped just now goes to the end of the list. The
-	// cursor stays on its row, as with d: the list must not jump there by itself.
-	if i >= 0 && (wasStopped || m.statusOf(m.view[i]) != "stopped") {
+	// The job too: a /branch inside the session gives it a new session id.
+	same := func(s claude.Session) bool { return s.SessionID == sid || (job != "" && m.roster[s.SessionID] == job) }
+	if i := slices.IndexFunc(m.view, same); i >= 0 {
 		m.cursor = i
 	}
 }
@@ -246,7 +249,7 @@ func (m *Model) adopt(msg refreshResult) {
 	m.worktrees = msg.worktrees
 	m.keepWorktreeChange()
 	m.states = msg.states
-	m.live = msg.live
+	m.live, m.unlisted = msg.live, msg.unlisted
 	m.auto.workers, m.auto.attached, m.auto.watchErr = msg.workers, msg.attached, msg.watchErr
 	m.eventMode = msg.events
 	m.unparked.Reload() // another cav may have stopped sessions and marked them to stay here
@@ -792,17 +795,8 @@ func (m *Model) handleListKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, m.ensurePreview()
 }
 
-// openCurrent attaches to the selected session — the enter/right action, shared
-// by the list and the filter prompt. It hands the terminal to `claude attach`
-// (resuming a stopped session, and leaving the stopped window if we were in it)
-// and returns that command, or nil if there's nothing to open or the selection
-// isn't attachable (a status message is set in that case). When the user leaves
-// the conversation, ExecProcess resumes cav in place with all state intact; the
-// attach exit code is ignored — leaving via Ctrl+Z/Ctrl+C is a normal exit.
-// openByName opens the session a `cav -o <name>` argument resolves to: cursor
-// onto it (switching to the stopped window if that's where it lives — resuming
-// flips back to main) and then the usual ↵ open path. Without a unique match it
-// pre-fills the filter and reports, returning nil — one keystroke from done.
+// openByName opens the session `cav -o <name>` resolves to, as enter would.
+// Without one match it sets the filter to the name and says so.
 func (m *Model) openByName(name string) tea.Cmd {
 	matches := m.resolveByName(name)
 	if len(matches) == 1 {
@@ -825,6 +819,10 @@ func (m *Model) openByName(name string) tea.Cmd {
 	m.filter = name
 	m.stoppedView = false
 	m.recompute()
+	if len(m.view) < len(matches) && m.dirSel != "" {
+		m.dirSel = "" // some of them live outside the selected directory
+		m.recompute()
+	}
 	if len(matches) == 0 {
 		m.status = fmt.Sprintf("no session named %q", name)
 	} else {
@@ -833,6 +831,8 @@ func (m *Model) openByName(name string) tea.Cmd {
 	return nil
 }
 
+// openCurrent opens the session under the cursor: the enter action of the
+// list and the filter. It returns nil, with a note, when it cannot be opened.
 func (m *Model) openCurrent() tea.Cmd {
 	s := m.current()
 	if s == nil {
@@ -851,19 +851,17 @@ func (m *Model) openCurrent() tea.Cmd {
 	}
 	m.markInUse(id, time.Now()) // auto-stop: opening counts, even if no refresh sees the attach
 	m.openSessions++
-	m.cameFrom = s.SessionID
-	// A live worker attaches directly. A stopped or sleep-dropped session has no
-	// live worker — the daemon has released the job, so `claude attach` alone
-	// errors ("job not found" / "not known to the daemon"). Respawn it first
-	// (same job id, from the stored respawn flags), then attach — exactly what
-	// the native agents view does.
-	live := m.hasWorker(s)
+	m.cameFrom = id
+	// A session the daemon does not list (stopped, done, dropped) is respawned
+	// first. All others attach as they are. Every way to open runs this script.
+	script, env := claude.OpenShell(id, label, !m.attachesBare(s))
 	if m.stoppedView {
-		// Resuming leaves the stopped window; the post-attach refresh reclassifies
-		// the now-active session into the main one.
+		// Resuming leaves the stopped window. The session shows in the main one
+		// once it runs, and the cursor goes to it then.
 		m.stoppedView = false
 		m.cursor = 0
 		m.recompute()
+		m.selectJobID, m.selectBy = id, time.Now().Add(m.cfg.Timeouts.Command)
 		note = "↩ resumed " + label
 	}
 	// Inside tmux, open in a disposable scratch session and switch the client to
@@ -876,38 +874,38 @@ func (m *Model) openCurrent() tea.Cmd {
 			// Floating popup over cav (the scratch-pad pattern): display-popup -E
 			// blocks until the attach ends and closing it IS the return — cav was
 			// rendering beneath the whole time. No watcher needed.
-			return m.popupAttachCmd(id, label, note, live)
+			return m.popupAttachCmd(id, label, note, script, env)
 		case "pane":
 			// Split pane in the same window: cav stays alongside at reduced
 			// width; the session pane closes on exit and cav re-expands.
-			if watch := m.paneAttachCmd(id, label, note, live); watch != nil {
+			if watch := m.paneAttachCmd(id, note, script, env); watch != nil {
 				return watch
 			}
 		default:
-			if watch := m.openInTmuxScratch(id, label, note, live); watch != nil {
+			if watch := m.openInTmuxScratch(id, note, script, env); watch != nil {
 				return watch
 			}
 		}
 		// Scratch setup failed (error already surfaced) — fall through to the
 		// classic handoff so the session still opens.
 	}
-	cmd := claude.AttachCmd(id, label) // label doubles as the terminal title while attached
-	if !live {
-		cmd = claude.ResumeAttachCmd(id, label)
-	}
 	// Stepping out never moves the cursor: the exit callback carries only the
-	// back-note. Highlight-on-appear (selectJobID) stays for create/fork/clone,
-	// which target new sessions rather than a step-out.
-	return tea.ExecProcess(cmd, func(error) tea.Msg {
+	// back-note.
+	return tea.ExecProcess(claude.ShellCmd(script, env), func(error) tea.Msg {
 		return steppedOut(note, id)
 	})
 }
 
-// hasWorker reports whether s is opened by a bare attach: the daemon lists it,
-// or a worker of it runs by now (the list can be one refresh behind). Only
-// what neither shows is respawned: a respawn restarts a worker that runs.
-func (m *Model) hasWorker(s *claude.Session) bool {
-	return m.live[s.SessionID] || workerRuns(m.jobID(s))
+// attachesBare reports whether s is opened with no respawn: the daemon lists
+// it, a worker of it runs by now, or cav does not know what the daemon lists.
+// A respawn restarts a worker that runs, so it is only for what is known gone.
+func (m *Model) attachesBare(s *claude.Session) bool {
+	if m.unlisted || m.live[s.SessionID] {
+		return true
+	}
+	runs, known := workerRuns(m.jobID(s))
+	// Records that are there but cannot tell now: its worker may run.
+	return runs || (!known && recordsKept())
 }
 
 // whyNotOpen says why s cannot be opened now, "" when it can.
@@ -933,14 +931,10 @@ var popupFailWindow = 2 * time.Second
 // suspended. The command blocks in a goroutine until then, so its return IS
 // the exit callback. A popup that fails to open (e.g. cav itself is inside a
 // popup — tmux won't nest them) surfaces the error with a hint.
-func (m *Model) popupAttachCmd(jobID, title, note string, live bool) tea.Cmd {
-	script, env := claude.AttachShell(jobID, title)
-	if !live {
-		script, env = claude.ResumeAttachShell(jobID, title)
-	}
+func (m *Model) popupAttachCmd(jobID, title, note, script string, env []string) tea.Cmd {
 	args := []string{"display-popup", "-E",
 		"-w", m.cfg.Attach.PopupWidth, "-h", m.cfg.Attach.PopupHeight,
-		"-T", " " + title + " "}
+		"-T", " " + strings.ReplaceAll(title, "#", "##") + " "} // -T is a tmux format: a # in a name must stay text
 	// The popup inherits the tmux *server's* environment, which can differ from
 	// cav's; pass through what the wrapper and claude need (see openInTmuxScratch).
 	for _, k := range []string{"HOME", "XDG_CONFIG_HOME", "CLAUDE_BIN", "PATH"} {
@@ -957,7 +951,7 @@ func (m *Model) popupAttachCmd(jobID, title, note string, live bool) tea.Cmd {
 		if out, err := exec.Command("tmux", args...).CombinedOutput(); err != nil && time.Since(start) < popupFailWindow {
 			// Failed to open at all (vs. the attach running and ending) — report,
 			// with the likeliest cause called out.
-			return actionMsg{leftJob: jobID, err: fmt.Errorf("tmux popup: %v: %s (popups can't nest; set attach.tmuxStyle to \"switch\" if cav runs inside one)",
+			return actionMsg{leftJob: jobID, err: fmt.Errorf("the popup closed at once: %v %s (the attach failed, or cav runs inside a popup: they can't nest, set attach.tmuxStyle to \"switch\")",
 				err, strings.TrimSpace(string(out)))}
 		}
 		return steppedOut(note, jobID)
@@ -970,11 +964,7 @@ func (m *Model) popupAttachCmd(jobID, title, note string, live bool) tea.Cmd {
 // naturally). Focus moves to the session pane; when the attach ends the pane
 // closes, cav re-expands, and the watcher fires the back-note + re-highlight.
 // Returns nil if the split failed (error surfaced; caller falls back).
-func (m *Model) paneAttachCmd(jobID, title, note string, live bool) tea.Cmd {
-	script, env := claude.AttachShell(jobID, title)
-	if !live {
-		script, env = claude.ResumeAttachShell(jobID, title)
-	}
+func (m *Model) paneAttachCmd(jobID, note, script string, env []string) tea.Cmd {
 	args := []string{"split-window", "-h", "-l", m.cfg.Attach.PaneSize, "-P", "-F", "#{pane_id}"}
 	if p := os.Getenv("TMUX_PANE"); p != "" {
 		args = append(args, "-t", p) // split cav's own pane, wherever focus is
@@ -1050,11 +1040,7 @@ func watchPaneCmd(paneID, jobID, note string) tea.Cmd {
 // the scratch means tmux switches the client straight back here when the attach
 // ends — cav never suspended. Returns the watcher command that fires the
 // back-note once the scratch is gone, or nil if setup failed.
-func (m *Model) openInTmuxScratch(jobID, title, note string, live bool) tea.Cmd {
-	script, env := claude.AttachShell(jobID, title)
-	if !live {
-		script, env = claude.ResumeAttachShell(jobID, title)
-	}
+func (m *Model) openInTmuxScratch(jobID, note, script string, env []string) tea.Cmd {
 	name := "cav-scratch-" + jobID
 	_ = exec.Command("tmux", "kill-session", "-t", name).Run() // stale leftover from a crash
 	args := []string{"new-session", "-d", "-s", name, "-P", "-F", "#{pane_id}"}

@@ -110,8 +110,26 @@ func TestSessionSourceKeepsTheLastListingWhenClaudeFails(t *testing.T) {
 			t.Fatalf("try %d: got %q, fromRecords %v, err %v; want the two workers and the kept entry", i, jobsOf(got), fromRecords, err)
 		}
 	}
-	if *calls != 1 {
-		t.Errorf("claude ran %d times across three refreshes, want 1", *calls)
+	if *calls != 1 || !src.failed {
+		t.Errorf("claude ran %d times across three refreshes, failed = %v; want 1, and the failure noted", *calls, src.failed)
+	}
+
+	// It is tried again after listRetry, not a whole safety interval later.
+	orig := listRetry
+	listRetry = time.Millisecond
+	t.Cleanup(func() { listRetry = orig })
+	time.Sleep(5 * time.Millisecond)
+	if src.list(); *calls != 2 {
+		t.Errorf("after listRetry claude ran %d times, want 2", *calls)
+	}
+	good := stubLiveSessions(t, nil, nil)
+	time.Sleep(5 * time.Millisecond)
+	if src.list(); *good != 1 || src.failed {
+		t.Errorf("a listing that works: claude ran %d times, failed = %v; want 1, and the failure cleared", *good, src.failed)
+	}
+	time.Sleep(5 * time.Millisecond)
+	if src.list(); *good != 1 {
+		t.Errorf("after a listing that works the safety interval counts again: claude ran %d times, want 1", *good)
 	}
 }
 
@@ -119,25 +137,44 @@ func TestSessionSourceKeepsTheLastListingWhenClaudeFails(t *testing.T) {
 // The records tell, so enter attaches and does not respawn a starting worker.
 func TestWorkerRunsLooksAtTheRecordsNow(t *testing.T) {
 	stubLiveRecords(t, []claude.Session{worker("aaaa0001", "busy")}, true)
-	if !workerRuns("aaaa0001") || workerRuns("bbbb0001") || workerRuns("") {
-		t.Error("workerRuns must be true for the job with a record, and only for it")
+	for job, want := range map[string]bool{"aaaa0001": true, "bbbb0001": false, "": false} {
+		if runs, known := workerRuns(job); runs != want || !known {
+			t.Errorf("workerRuns(%q) = %v, %v; want %v from records that can tell", job, runs, known, want)
+		}
 	}
 
 	m := openModel(t, "fresh")
 	fresh := m.all[0]
 	m.roster = claude.Roster{fresh.SessionID: "aaaa0001"}
-	if !m.hasWorker(&fresh) {
+	if !m.attachesBare(&fresh) {
 		t.Error("a session with a worker record must count as live before the list shows it")
 	}
 	m.roster[fresh.SessionID] = "bbbb0001"
-	if m.hasWorker(&fresh) {
+	if m.attachesBare(&fresh) {
 		t.Error("neither listed nor running: the open must respawn")
 	}
 	// The daemon lists sessions that have no process. A bare attach wakes
 	// them, and a respawn would restart a worker that started a moment ago.
 	m.live[fresh.SessionID] = true
-	if !m.hasWorker(&fresh) {
+	if !m.attachesBare(&fresh) {
 		t.Error("listed with no process: the open must attach, with no respawn")
+	}
+	m.live[fresh.SessionID] = false
+
+	// Records that are there but cannot tell now (ps was cut off): its worker
+	// may run, so no respawn. An older claude keeps no records: the list decides.
+	kept, orig := true, recordsKept
+	recordsKept = func() bool { return kept }
+	t.Cleanup(func() { recordsKept = orig })
+	stubLiveRecords(t, nil, false)
+	if runs, known := workerRuns("bbbb0001"); runs || known {
+		t.Errorf("workerRuns = %v, %v with records that cannot tell; want false, false", runs, known)
+	}
+	if !m.attachesBare(&fresh) {
+		t.Error("the records cannot tell: the open must attach, a respawn could restart a worker that runs")
+	}
+	if kept = false; m.attachesBare(&fresh) {
+		t.Error("a claude that keeps no records: a session the daemon does not list is respawned, as it always was")
 	}
 }
 
@@ -349,6 +386,20 @@ func TestWaitEndsOnRTheIntervalAndAStop(t *testing.T) {
 	if !r.wait(true) || !r.src.force {
 		t.Error("r must end the wait and ask for a full listing")
 	}
+
+	// A listing that failed is asked for again after listRetry, with no event.
+	orig := listRetry
+	listRetry = 10 * time.Millisecond
+	t.Cleanup(func() { listRetry = orig })
+	r.src.failed = true
+	retried := make(chan bool, 1)
+	go func() { retried <- r.wait(true) }()
+	select {
+	case <-retried:
+	case <-time.After(5 * time.Second):
+		t.Fatal("after a failed listing the wait must end after listRetry")
+	}
+	r.src.failed = false
 
 	r.src.force = false
 	r.act.refreshAgain()

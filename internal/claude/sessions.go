@@ -55,6 +55,17 @@ func sessionsDir() (string, bool) {
 	return filepath.Join(h, ".claude", "sessions"), err == nil
 }
 
+// KeepsRecords reports whether this claude writes process records at all. An
+// older one does not, and then only the listing tells which sessions run.
+func KeepsRecords() bool {
+	dir, ok := sessionsDir()
+	if !ok {
+		return false
+	}
+	_, err := os.Stat(dir)
+	return err == nil
+}
+
 // readSessionRecords reads every process record it can. ok is false when the
 // directory or a record cannot be read, so the caller cannot rely on the rest.
 func readSessionRecords() (recs []sessionRecord, ok bool) {

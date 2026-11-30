@@ -10,6 +10,19 @@ import (
 
 // sessionHome returns an empty home with a sessions directory, and forgets the
 // processes verified so far.
+// An older claude writes no process records. cav must know, or it would take
+// "no records" for "the records cannot tell" and never respawn a session.
+func TestKeepsRecords(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	if KeepsRecords() {
+		t.Error("no sessions directory: this claude keeps no records")
+	}
+	sessionHome(t)
+	if !KeepsRecords() {
+		t.Error("a sessions directory: this claude keeps records")
+	}
+}
+
 func sessionHome(t *testing.T) string {
 	t.Helper()
 	home := t.TempDir()

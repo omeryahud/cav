@@ -290,7 +290,7 @@ func (m *Model) autoStopDone(msg autoStoppedMsg, now time.Time) {
 		if err := m.unparked.Remove(t.sessionID); err != nil {
 			m.err = err
 		}
-		m.keepCursor(m.recompute)
+		m.recompute()
 	}
 	switch {
 	case msg.outcome == inUse:

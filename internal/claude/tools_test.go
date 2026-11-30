@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -116,6 +117,21 @@ func TestPgrepThatMatchesNothingIsAnAnswer(t *testing.T) {
 	}
 	if _, ok := OtherCavs(); ok {
 		t.Error("pgrep failed: OtherCavs must give no answer")
+	}
+}
+
+// One script opens a session, with a respawn first only when asked for one.
+func TestOpenShellRespawnsOnlyWhenAsked(t *testing.T) {
+	bare, env := OpenShell("abcd1234", "a name", false)
+	first, _ := OpenShell("abcd1234", "a name", true)
+	if strings.Contains(bare, "respawn") || !strings.Contains(first, `respawn "$CAV_JOB" && cav_attach "$CAV_JOB"`) {
+		t.Errorf("OpenShell: a respawn in the bare script, or none in the other")
+	}
+	if !strings.HasSuffix(bare, `cav_attach "$CAV_JOB"`) || len(env) != 3 || env[1] != "CAV_JOB=abcd1234" || env[2] != "CAV_TITLE=a name" {
+		t.Errorf("OpenShell: the bare script must end in the attach, with the job and the title in its env, got %q", env)
+	}
+	if cmd := ShellCmd(bare, env); len(cmd.Args) != 3 || cmd.Args[2] != bare || !slices.Contains(cmd.Env, "CAV_JOB=abcd1234") {
+		t.Errorf("ShellCmd must run the script with sh and its env, got %q", cmd.Args[:2])
 	}
 }
 

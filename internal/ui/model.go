@@ -107,6 +107,7 @@ type (
 		at          time.Time                 // when the session statuses were read
 		done        time.Time                 // when the refresh finished
 		fromRecords bool                      // the live sessions came from claude's process records, with no CLI call
+		unlisted    bool                      // the last `claude agents` failed: cav does not know what the daemon lists
 		events      bool                      // file events drive the refreshes (no polling)
 	}
 	errMsg    struct{ err error }
@@ -170,7 +171,7 @@ type Model struct {
 	view           []claude.Session          // filtered/searched subset shown
 	roster         claude.Roster             // sessionId -> job id (attachable iff present)
 	states         map[string]string         // sessionId -> job lifecycle state (working/done/blocked)
-	live           map[string]bool           // sessionId -> has a live daemon worker (else respawn to attach)
+	live           map[string]bool           // sessionId -> the daemon lists it, with a process or not (see attachesBare)
 	names          *names.Store              // cav-local display-name overrides
 	labels         *labels.Store             // cav-local searchable labels (L), shown as #tag on the row
 	dismissed      *dismiss.Store            // cav-local set of sessions hidden with d (survives restart)
@@ -209,7 +210,8 @@ type Model struct {
 	selectBy       time.Time                    // when cav stops waiting to highlight it: a late jump would surprise
 	editing        string                       // session id that R or L was started on: the prompt acts on it, not on the cursor row
 	openSessions   int                          // sessions open from this cav now (inside tmux cav keeps running)
-	cameFrom       string                       // session the user opened last, until the next key: it keeps the cursor
+	cameFrom       string                       // job the user opened last: it keeps the cursor until the user moves off it
+	unlisted       bool                         // the last listing failed: what the daemon lists is not known
 	wtChange       worktreeChange               // what W or X just did, kept until a refresh shows the same
 	pendingClone   map[string]string            // jobId -> intended "copy-…" name; the clone stays hidden until it appears under it
 	pending        *claude.Session              // session awaiting delete confirmation
@@ -357,7 +359,7 @@ func doRefresh(src *sessionSource, launchDir string, watchAttached bool) refresh
 	states := map[string]string{}
 	seen := map[string]bool{}
 	liveJobs := map[string]bool{}
-	liveSet := map[string]bool{} // sessionIds with a live daemon worker
+	liveSet := map[string]bool{} // sessionIds the daemon lists, with a process or not
 	var sessions []claude.Session
 
 	// 1) Live sessions: the job id comes from the listing when claude gives it,
@@ -425,7 +427,7 @@ func doRefresh(src *sessionSource, launchDir string, watchAttached bool) refresh
 	repoOf, worktrees := scanWorktrees(cwds)
 	rr := refreshResult{sessions: sessions, roster: roster, states: states, live: liveSet,
 		otherCavs: countOtherCavs(), repoOf: repoOf, worktrees: worktrees,
-		workers: workerActivities(sessions, roster, jobRecs), at: at, fromRecords: fromRecords}
+		workers: workerActivities(sessions, roster, jobRecs), at: at, fromRecords: fromRecords, unlisted: src.failed}
 	if watchAttached {
 		rr.attached, rr.watchErr = watchedJobs(listErr, sessions, roster)
 	}
@@ -672,6 +674,9 @@ func (r *refresher) wait(events bool) bool {
 	every := eventInterval(r.l, r.watchAttached)
 	if wtScanShort {
 		every = min(every, scanRetry)
+	}
+	if r.src.failed {
+		every = min(every, listRetry)
 	}
 	if !events {
 		if every = r.pollDelay(); every == 0 {

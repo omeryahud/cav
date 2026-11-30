@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -17,6 +18,7 @@ const listTimeout = 8 * time.Second
 // Tests stub the readers of claude's process records.
 var (
 	liveRecords = claude.LiveSessions
+	recordsKept = claude.KeepsRecords // false on a claude that writes no process records
 	liveRecord  = claude.LiveSession
 )
 
@@ -30,7 +32,12 @@ type sessionSource struct {
 	listedAt   time.Time
 	workers    string // the worker set at the last full listing
 	force      bool   // the user asked for a full listing
+	failed     bool   // the last listing failed: cav does not know what the daemon lists
 }
+
+// listRetry is how soon a listing that failed is tried again: not at every
+// refresh (under load each try costs seconds), but not a safety interval later.
+var listRetry = 10 * time.Second
 
 // list returns the sessions as `claude agents --json` lists them. fromRecords
 // tells that the live ones were read from the process records, with no CLI call.
@@ -40,14 +47,20 @@ func (src *sessionSource) list() (sessions []claude.Session, fromRecords bool, e
 	defer cancel()
 	if !ok || src.polling {
 		sessions, err = liveSessions(ctx)
+		src.failed = err != nil
 		return sessions, false, err
 	}
 	if src.track != nil {
 		src.track(workerJobs(workers))
 	}
 	// The CLI still gives the sessions the daemon lists with no process.
-	if key := workerKey(workers); src.force || key != src.workers || time.Since(src.listedAt) >= src.safetyPoll {
-		if full, err := liveSessions(ctx); err == nil {
+	due := src.safetyPoll
+	if src.failed {
+		due = min(due, listRetry)
+	}
+	if key := workerKey(workers); src.force || key != src.workers || time.Since(src.listedAt) >= due {
+		full, err := liveSessions(ctx)
+		if src.failed = err != nil; !src.failed {
 			src.listing = full
 		}
 		src.listedAt, src.workers, src.force = time.Now(), key, false
@@ -56,13 +69,10 @@ func (src *sessionSource) list() (sessions []claude.Session, fromRecords bool, e
 }
 
 // workerRuns reports whether the job has a worker process right now, by a
-// fresh look at the process records: the list can be one refresh behind.
-func workerRuns(jobID string) bool {
-	if jobID == "" {
-		return false
-	}
-	_, ok := liveRecord(jobID)
-	return ok
+// fresh look at the process records. known is false when they cannot tell.
+func workerRuns(jobID string) (runs, known bool) {
+	workers, ok := liveRecords()
+	return ok && slices.ContainsFunc(workers, func(s claude.Session) bool { return s.JobID == jobID }), ok
 }
 
 // workerKey names a worker set, to tell when a worker started or ended.

@@ -325,19 +325,15 @@ const attachWatch = `cav_attach() {
 }
 `
 
-// AttachShell is the sh script (and its extra env pairs) that attaches to a
-// session under the ←-detach watchdog. The two consumers wire it differently:
-// AttachCmd runs it on cav's own terminal via ExecProcess; the tmux-scratch
-// path runs it inside a scratch tmux session (env passed with `tmux -e`).
-func AttachShell(jobID, title string) (script string, env []string) {
-	return attachWatch + `cav_attach "$CAV_JOB"`, attachEnvVars(jobID, title)
-}
-
-// ResumeAttachShell is AttachShell for a stopped/dropped session: respawn
-// first (same job id), then attach.
-func ResumeAttachShell(jobID, title string) (script string, env []string) {
-	return attachWatch + `"$CAV_CLAUDE" respawn "$CAV_JOB" && cav_attach "$CAV_JOB"`,
-		attachEnvVars(jobID, title)
+// OpenShell is the sh script (and its extra env pairs) that opens a session
+// under the ←-detach watchdog: a bare attach, or with respawn a respawn first
+// (same job id). A respawn restarts a worker that runs: see attachesBare in ui.
+func OpenShell(jobID, title string, respawn bool) (script string, env []string) {
+	script = attachWatch + `cav_attach "$CAV_JOB"`
+	if respawn {
+		script = attachWatch + `"$CAV_CLAUDE" respawn "$CAV_JOB" && cav_attach "$CAV_JOB"`
+	}
+	return script, attachEnvVars(jobID, title)
 }
 
 // attachEnvVars is the watchdog script's own environment: the claude binary,
@@ -346,11 +342,9 @@ func attachEnvVars(jobID, title string) []string {
 	return []string{"CAV_CLAUDE=" + Bin(), "CAV_JOB=" + jobID, "CAV_TITLE=" + title}
 }
 
-// AttachCmd builds the command to attach to a session (full terminal handoff),
-// watchdogged so an ←-detach returns to cav instead of the native agent view.
-// The terminal title is set to title (the session's display name) while inside.
-func AttachCmd(id, title string) *exec.Cmd {
-	script, env := AttachShell(id, title)
+// ShellCmd runs an OpenShell script on cav's own terminal (the full handoff).
+// Inside tmux the same script runs in a popup, a pane or a scratch session.
+func ShellCmd(script string, env []string) *exec.Cmd {
 	cmd := exec.Command("sh", "-c", script)
 	cmd.Env = append(os.Environ(), env...)
 	return cmd
@@ -359,19 +353,6 @@ func AttachCmd(id, title string) *exec.Cmd {
 // LogsShellCmd builds a shell command that pages a session's logs with less.
 func LogsShellCmd(id string) *exec.Cmd {
 	return exec.Command("sh", "-c", fmt.Sprintf("%s logs %s | less -R +G", Bin(), id))
-}
-
-// ResumeAttachCmd respawns a stopped/dropped background session, then attaches —
-// the path the native agents view uses. `claude attach` alone fails once the
-// daemon has released the worker ("job not found"); `claude respawn` restarts it
-// (same job id) from the stored respawnFlags/resumeSessionId, after which attach
-// succeeds. The attach runs under the same ←-detach watchdog (and terminal
-// title) as AttachCmd.
-func ResumeAttachCmd(jobID, title string) *exec.Cmd {
-	script, env := ResumeAttachShell(jobID, title)
-	cmd := exec.Command("sh", "-c", script)
-	cmd.Env = append(os.Environ(), env...)
-	return cmd
 }
 
 // Fork starts a new background session that continues parentSessionID's

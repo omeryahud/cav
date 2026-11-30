@@ -40,7 +40,7 @@ after.
 - `internal/claude/` — the only place that talks to the `claude` CLI and the
   on-disk daemon/job state.
   - `types.go` — `Session` (mirrors `claude agents --json`).
-  - `client.go` — `List`, `Stop`, `Create`, `AttachCmd`, `ResumeAttachCmd`,
+  - `client.go`: `List`, `Stop`, `Create`, `OpenShell`, `ShellCmd`,
     `LogsShellCmd`, `Logs`, `Roster`/`LoadRoster`/`JobID`, `JobState`,
     `JobRecord`/`ScanJobs`.
   - `sessions.go`: `LiveSessions`/`LiveSession`, the live workers read from
@@ -238,7 +238,11 @@ started or ended), on `r`, and once per `list.safetyPollMs` as a cross-check.
 Between those, the live workers come from the process records and
 `mergeListing` keeps the last listing's order and its entries with no process
 (the daemon lists sessions that have none). A listing that fails keeps the
-previous one and is not retried until the next safety interval. Measured on
+previous one and is tried again after `listRetry` (10s), not at every
+refresh: under load each try costs seconds. **A failed listing is not an
+empty one**: the refresh says so (`refreshResult.unlisted`), and until a
+listing works cav takes no session for "not listed" (see **Open / resume**).
+Measured on
 this machine: one `claude` start in 80s, where the polling build started one
 per refresh. A one-second UI tick (`tickMsg`, `needsTick`) does what a refresh
 used to do on time. It runs only while a footer note shows (it expires the
@@ -494,12 +498,17 @@ visible at a glance.
     the header shows `↑`/`↑↓`/`↓` for which way more content exists, and the offset
     resets to the bottom whenever the selected session changes.
 - **Open / resume** (`↵` or `→`) branches on whether the session has a **live
-  worker** (`hasWorker`): the `live` set from `doRefresh`, which holds every
+  worker** (`attachesBare`): the `live` set from `doRefresh`, which holds every
   session the daemon lists, **also the ones with no process** (a bare attach
   wakes those, and that is most sessions on a normal day: 14 of 18 when
   measured), or a worker record that shows a process at that moment
   (`workerRuns`: the list can be one refresh behind for a session that was
-  just made). Only a session that neither shows is respawned.
+  just made), or cav cannot tell: the last listing failed (`m.unlisted`), or
+  the process records are there but cannot be read now (`recordsKept`, a
+  `ps` that was cut off). Only a session that is known to be neither listed
+  nor running is respawned. `openCurrent` picks once
+  (`claude.OpenShell(id, title, respawn)`), and every way to open (popup,
+  pane, scratch session, plain handoff) runs that one script.
   ⚠️ `claude respawn` **forces a restart** (read in the 2.1.332 binary: it
   stops a live worker first, and it skips the checks a wake makes, so a
   session whose transcript is gone runs its first prompt again). A bare
@@ -513,7 +522,9 @@ visible at a glance.
   would be cut off under the user.
   - **Inside tmux** (`$TMUX` set, `attach.tmuxScratch` on — the default), the
     attach opens in a **floating popup over cav** (`tmux display-popup -E`,
-    titled with the session name, sized by `attach.popupWidth/Height`, env via
+    titled with the session name (the title is a tmux format, so each `#` in
+    a name is doubled: `#(...)` in a format runs a command), sized by
+    `attach.popupWidth/Height`, env via
     `-e`) — the scratch-pad pattern. cav is never suspended: it keeps rendering
     beneath (refresh throttled by the idle backoff), and when the attach ends
     (`←`, ctrl+z, exit) the popup closes — **instant return, no repaint**. The
@@ -545,12 +556,14 @@ visible at a glance.
   - **Stepping out never moves the cursor.** Every exit path (the ExecProcess
     callback and the popup/pane/scratch watchers) carries only the back-note,
     with no `selectJob`, so the highlight stays wherever the user has it.
-    The `selectJobID` highlight-on-appear mechanism belongs to create, fork,
-    and clone only, which target new sessions rather than a step-out.
+    The `selectJobID` highlight-on-appear mechanism belongs to create, fork
+    and clone, which target new sessions, and to a resume from the stopped
+    window: the main window does not list that session yet, so the cursor
+    goes to it when it shows there.
   - **No live worker** (stopped / done / sleep-dropped: the daemon does not
     list the job. On older claude a bare `claude attach` then failed with
     "No job matching"; 2.1.332 wakes the job, see the warning above) → opened with
-    `ResumeAttachCmd`: `claude respawn <jobId> && claude attach <jobId>`. `respawn`
+    `OpenShell` with `respawn`: `claude respawn <jobId> && claude attach <jobId>`. `respawn`
     restarts the session **in place** (same job id, from the stored
     respawnFlags/resumeSessionId), after which attach succeeds — the same revive
     the native agent view does. From the stopped window, resuming returns to main.
@@ -788,13 +801,16 @@ visible at a glance.
   list again (a status change moves a session to another bucket) leaves the
   cursor on its row, so a list that is left alone never scrolls by itself.
   One exception: **the session the user opened last keeps the cursor**
-  (`m.cameFrom`, set in `openCurrent`, cleared by the next key; `keepCursor`
-  in `handleRefresh`). Stepping out of a session that then ends its turn
-  and moves must not put a neighbor under the cursor: enter goes back into
-  the same session. Even then the cursor stays on its row when that session
-  left the view (`d`) or was stopped just now (auto-stop): a stopped session
-  goes to the end of the list, and the list must not jump there. Hiding a
-  fork also keeps the cursor on its session. `R` and `L` act on the
+  (`m.cameFrom`, a job id, set in `openCurrent`; `keepCursor` in
+  `handleRefresh`). Stepping out of a session that then ends its turn and
+  moves must not put a neighbor under the cursor: enter goes back into the
+  same session. That holds wherever the session goes: to the stopped rows
+  at the end when auto-stop stops it (the list then moves to it, which is
+  the price), and under a new session id after a `/branch`. It ends when
+  the user moves the cursor off it; a key that moves nothing (a second `←`
+  after stepping out) changes nothing. When the session leaves the view
+  (`d`) the cursor stays on its row. Hiding a fork also keeps the cursor on
+  its session. `R` and `L` act on the
   session they were started on (`m.editing`; the labels prompt names it),
   like `d` and `x` (`m.pending`) and `F` and `C` (`m.newParent`). The
   highlight of a new session (`highlightNew`) waits while any prompt is open
@@ -848,8 +864,9 @@ visible at a glance.
   selection goes to `all` first. The open is exactly
   like pressing `↵` on it: respawn if stopped, watchdog, title, and stepping
   out lands back in cav with it highlighted. No or many matches → the list
-  opens with the filter pre-set to `<name>` and a status note, so you're one
-  keystroke from done. `-h`/`--help` prints usage; `-o` with no name exits 2.)
+  opens with the filter pre-set to `<name>` and a status note (and with
+  every directory shown when a match lives outside the selected one), so
+  you're one keystroke from done. `-h`/`--help` prints usage; `-o` with no name exits 2.)
   · `cav -n <name> [-a]` (`--new`: create a session **in the current dir** at
   startup — Init fires `createCmd` alongside the first refresh; the session is
   highlighted once it registers, exactly like the TUI `n`. The name is
