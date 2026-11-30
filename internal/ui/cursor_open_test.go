@@ -52,7 +52,7 @@ func worksAbove(m *Model, listing func(bool) refreshResult, sid string) refreshR
 func TestResumeWithThePlainHandoffPutsTheCursorOnTheSession(t *testing.T) {
 	for _, order := range []string{"the step-out first", "the refresh first"} {
 		m, old, fresh, listing := stoppedModel(t)
-		if _, cmd := m.Update(enterKey()); cmd == nil || m.stoppedView || m.cursor != 0 || m.handedOff != "job1" {
+		if _, cmd := m.Update(enterKey()); cmd == nil || m.stoppedView || m.cursor != 0 || m.openJobs["job1"] != 1 {
 			t.Fatalf("setup: the resume should start and show the main window from the top, cursor in row %d", m.cursor)
 		}
 		m.selectBy = time.Now().Add(-time.Second) // the user was inside the session for longer than the wait
@@ -64,7 +64,7 @@ func TestResumeWithThePlainHandoffPutsTheCursorOnTheSession(t *testing.T) {
 			m.Update(worksAbove(m, listing, old))
 			m.Update(steppedOut("↩ resumed fresh", "job1"))
 		}
-		if cur := m.current(); cur == nil || cur.SessionID != fresh || m.handedOff != "" {
+		if cur := m.current(); cur == nil || cur.SessionID != fresh || len(m.openJobs) != 0 {
 			t.Errorf("%s: cursor in row %d, want it on the resumed session", order, m.cursor)
 		}
 		m.Update(worksAbove(m, listing, fresh)) // it works and sorts to the top
@@ -74,6 +74,224 @@ func TestResumeWithThePlainHandoffPutsTheCursorOnTheSession(t *testing.T) {
 		if m.Update(enterKey()); opened(m, old) {
 			t.Errorf("%s: enter after stepping out opened the neighbor", order)
 		}
+	}
+}
+
+// threeModel has the sessions aaa, bbb and new (job0, job1, job2). listed(n)
+// is a refresh that lists the first n of them.
+func threeModel(t *testing.T) (m *Model, listed func(n int) refreshResult) {
+	t.Helper()
+	m = openModel(t, "aaa", "bbb", "new")
+	m.input = textinput.New()
+	m.refreshes = make(chan refreshResult)
+	close(m.refreshes)
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("TMUX", "")
+	all := slices.Clone(m.all)
+	listed = func(n int) refreshResult {
+		r := refreshResult{sessions: slices.Clone(all[:n]), roster: claude.Roster{}, states: map[string]string{}, live: map[string]bool{}}
+		for i, s := range all {
+			r.roster[s.SessionID] = "job" + string(rune('0'+i))
+			r.live[s.SessionID] = i < n
+		}
+		return r
+	}
+	return m, listed
+}
+
+func rowOf(m *Model, name string) int {
+	return slices.IndexFunc(m.view, func(s claude.Session) bool { return s.Name == name })
+}
+
+func curName(m *Model) string {
+	if cur := m.current(); cur != nil {
+		return cur.Name
+	}
+	return "(none)"
+}
+
+// Outside tmux the message of a create that returned during an attach waits
+// behind it. Its wait counts from when claude returned, so a session made an
+// hour ago does not take the cursor off the session the user came out of.
+func TestACreateThatReturnedDuringAHandoffDoesNotJumpLate(t *testing.T) {
+	m, listed := threeModel(t)
+	m.Update(listed(2))
+	m.cursor = rowOf(m, "bbb")
+	if _, cmd := m.Update(enterKey()); cmd == nil || m.openJobs["job1"] != 1 {
+		t.Fatalf("setup: bbb should open with the plain handoff, open jobs %v", m.openJobs)
+	}
+	m.Update(steppedOut("← back from bbb", "job1"))
+	m.Update(createdMsg{jobID: "job2", label: "new", at: time.Now().Add(-time.Hour)})
+	m.Update(listed(3))
+	if got := curName(m); got != "bbb" || m.selectJobID != "" {
+		t.Errorf("after stepping out of bbb the cursor is on %q; a session made an hour ago must not take it", got)
+	}
+
+	// The same for a fork and for `cav -n -a`, here of a session not listed yet.
+	m.Update(forkedMsg{childJobID: "job9", cloneName: "later", at: time.Now().Add(-time.Hour)})
+	if m.Update(tickMsg{}); m.selectJobID != "" {
+		t.Error("a fork that returned an hour ago must not wait for a highlight")
+	}
+	m.Update(createdMsg{jobID: "job9", label: "later", attach: true, at: time.Now().Add(-time.Hour)})
+	if m.attachJob != "" {
+		t.Errorf("a create with -a that returned an hour ago must not wait to open, still waiting for %q", m.attachJob)
+	}
+}
+
+// enter on a session sets the rule for it, and the next enter on another one
+// sets it for that one: the key that opens is never taken for a move off it.
+func TestEnterOnASessionSetsTheRuleForIt(t *testing.T) {
+	m, listed := threeModel(t)
+	m.Update(listed(3))
+	m.cursor = rowOf(m, "bbb")
+	if m.Update(enterKey()); m.cameFrom != "job1" {
+		t.Errorf("enter on bbb: came from %q, want job1", m.cameFrom)
+	}
+	m.Update(steppedOut("← back from bbb", "job1"))
+	m.cursor = rowOf(m, "aaa")
+	if m.Update(enterKey()); m.cameFrom != "job0" {
+		t.Errorf("enter on aaa after bbb: came from %q, want job0", m.cameFrom)
+	}
+}
+
+// o sorts the list under the cursor: the cursor goes along with the session
+// the user came out of, and the preview is asked for that session.
+func TestTheSortKeyTakesTheCursorAndThePreviewAlong(t *testing.T) {
+	m, listed := threeModel(t)
+	m.groupMode = groupStatusDir
+	m.previewOn, m.width, m.height = true, 240, 40
+	m.Update(listed(3))
+	m.cursor = rowOf(m, "bbb")
+	m.Update(enterKey())
+	m.Update(steppedOut("← back from bbb", "job1"))
+	bbb := m.current().SessionID
+	delete(m.prevCache, bbb)
+	delete(m.prevReq, bbb)
+	if m.Update(keys("o")); curName(m) != "bbb" || m.cameFrom != "job1" {
+		t.Fatalf("o: cursor on %q, came from %q; want it with bbb", curName(m), m.cameFrom)
+	}
+	if !m.prevReq[bbb] {
+		t.Error("the cursor went along with bbb, but its preview was not asked for")
+	}
+}
+
+// A resume inside tmux (cav keeps running) that takes longer than the wait to
+// show keeps its highlight for as long as the session is open from this cav.
+func TestAResumeThatShowsLateKeepsItsHighlightWhileItIsOpen(t *testing.T) {
+	m, old, fresh, listing := stoppedModel(t)
+	t.Setenv("TMUX", "/tmp/fake,1,0")
+	m.cfg.Attach.TmuxScratch, m.cfg.Attach.TmuxStyle = true, "popup"
+	if _, cmd := m.Update(enterKey()); cmd == nil || m.selectJobID != "job1" || m.openJobs["job1"] != 1 {
+		t.Fatalf("setup: a popup resume should wait for job1, waits for %q", m.selectJobID)
+	}
+	m.selectBy = time.Now().Add(-time.Second) // the respawn took longer than the wait
+	if m.Update(tickMsg{}); m.selectJobID != "job1" {
+		t.Fatal("the session is open from this cav: its highlight must wait for it")
+	}
+	m.Update(worksAbove(m, listing, old)) // now it shows, below the other one
+	if cur := m.current(); cur == nil || cur.SessionID != fresh {
+		t.Errorf("the resumed session shows: cursor in row %d, want it on that session", m.cursor)
+	}
+	m.Update(steppedOut("↩ resumed fresh", "job1"))
+	if m.Update(enterKey()); opened(m, old) {
+		t.Error("enter after stepping out of the resumed session opened the neighbor")
+	}
+}
+
+// The message of a create that returned long ago (it waited behind an attach)
+// must not take the place of a highlight that still waits for a resumed session.
+func TestAnOldCreateLeavesAWaitingHighlightAlone(t *testing.T) {
+	m, _, fresh, _ := stoppedModel(t)
+	if _, cmd := m.Update(enterKey()); cmd == nil || m.selectJobID != "job1" {
+		t.Fatalf("setup: the resume should wait for job1, waits for %q", m.selectJobID)
+	}
+	m.Update(createdMsg{jobID: "job9", label: "old", at: time.Now().Add(-time.Hour)})
+	if m.selectJobID != "job1" {
+		t.Errorf("a create that returned an hour ago replaced the highlight of %s: now waiting for %q", fresh, m.selectJobID)
+	}
+	m.Update(createdMsg{jobID: "job9", label: "new", at: time.Now()})
+	if m.selectJobID != "job9" {
+		t.Errorf("a create that returned just now takes the highlight, still waiting for %q", m.selectJobID)
+	}
+}
+
+// A session the user opens by hand needs no highlight any more: one that
+// still waited for it must not pull the cursor back later.
+func TestOpeningASessionByHandEndsItsHighlight(t *testing.T) {
+	m, fresh, listing := attachModel(t)
+	m.input = textinput.New()
+	m.Update(listing(true))
+	m.Update(keys("/")) // a prompt is open: the highlight waits
+	m.Update(createdMsg{jobID: "job1", label: "fresh"})
+	if m.selectJobID != "job1" {
+		t.Fatalf("setup: the highlight should wait while the prompt is open, waits for %q", m.selectJobID)
+	}
+	m.cursor = 1
+	if m.Update(enterKey()); !opened(m, fresh) || m.selectJobID != "" {
+		t.Fatalf("enter in the filter opens the new session: opened = %v, highlight still waits for %q", opened(m, fresh), m.selectJobID)
+	}
+	m.Update(steppedOut("← back", "job1"))
+	m.Update(keys("k")) // the user moves to the other session
+	row := m.cursor
+	if m.Update(tickMsg{}); m.cursor != row {
+		t.Errorf("the user moved to row %d after stepping out; a tick pulled the cursor to row %d", row, m.cursor)
+	}
+}
+
+// esc, and enter on an empty search prompt, clear a content search: the list
+// grows under the cursor, and the cursor stays with the session.
+func TestClearingASearchKeepsTheCursorOnTheSessionTheUserCameFrom(t *testing.T) {
+	for _, how := range []string{"esc", "f and an empty enter"} {
+		m, fresh, listing := attachModel(t)
+		m.input = textinput.New()
+		m.groupMode = groupStatusDir
+		m.Update(worksAbove(m, listing, m.all[0].SessionID)) // aaa sorts above fresh
+		m.matchIDs = map[string]bool{fresh: true}            // a content search that only fresh passes
+		m.recompute()
+		if cur := m.current(); cur == nil || cur.SessionID != fresh || len(m.view) != 1 {
+			t.Fatalf("setup: the search should leave only fresh, got %+v", cur)
+		}
+		if cmd := m.openCurrent(); cmd == nil {
+			t.Fatal("setup: the open should start")
+		}
+		m.Update(steppedOut("← back from fresh", "job1"))
+		if how == "esc" {
+			m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+		} else {
+			m.Update(keys("f"))
+			m.Update(enterKey())
+		}
+		if cur := m.current(); len(m.view) != 2 || cur == nil || cur.SessionID != fresh {
+			t.Errorf("%s: %d rows, cursor in row %d; want both rows, and the cursor on the session the user came out of", how, len(m.view), m.cursor)
+		}
+	}
+}
+
+// The sort key typed into the filter is a letter of the filter. It must not
+// pull the cursor to the session the user came out of.
+func TestTheSortKeyTypedInTheFilterIsALetter(t *testing.T) {
+	m := openModel(t, "alpha", "zoo-1", "zoo-2")
+	m.input = textinput.New()
+	m.refreshes = make(chan refreshResult)
+	close(m.refreshes)
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("TMUX", "")
+	rr := refreshResult{sessions: m.all, roster: claude.Roster{}, states: map[string]string{}, live: map[string]bool{}}
+	for i := range m.all {
+		m.all[i].Kind = "" // "background" has an o in it, and the filter reads the kind too
+		rr.roster[m.all[i].SessionID], rr.live[m.all[i].SessionID] = "job"+string(rune('0'+i)), true
+		rr.states[m.all[i].SessionID] = "idle"
+	}
+	m.Update(rr)
+	m.cursor = 1
+	if cmd := m.openCurrent(); cmd == nil || m.cameFrom != "job1" {
+		t.Fatalf("setup: zoo-1 should open, came from %q", m.cameFrom)
+	}
+	m.Update(steppedOut("← back from zoo-1", "job1"))
+	m.Update(keys("/"))
+	m.Update(keys("o")) // alpha goes: zoo-1 is in row 0 now, zoo-2 in row 1
+	if cur := m.current(); len(m.view) != 2 || m.cursor != 1 || cur == nil || cur.Name != "zoo-2" {
+		t.Errorf("o typed in the filter: %d rows, cursor in row %d; want the cursor kept in row 1", len(m.view), m.cursor)
 	}
 }
 
@@ -87,8 +305,8 @@ func TestAHighlightGivesUpOnTimeWhileAnotherSessionIsOpen(t *testing.T) {
 		m.cursor = 0
 		if how == "in a pane" {
 			m.openSessions = 1 // cav keeps running beside it
-		} else if cmd := m.openCurrent(); cmd == nil || m.handedOff != "job0" {
-			t.Fatalf("setup: the open should hand the terminal over, to %q", m.handedOff)
+		} else if cmd := m.openCurrent(); cmd == nil || m.openJobs["job0"] != 1 {
+			t.Fatalf("setup: the open should hand the terminal over, open jobs %v", m.openJobs)
 		}
 		m.Update(createdMsg{jobID: "job9", label: "elsewhere"}) // made meanwhile, not in this view
 		m.selectBy = time.Now().Add(-time.Second)
@@ -183,9 +401,10 @@ func TestASessionMadeFromTheStoppedWindowIsHighlightedInTheMainOne(t *testing.T)
 	if m.selectJobID != "job1" {
 		t.Fatalf("the stopped window shows: the highlight must wait, still waiting for %q", m.selectJobID)
 	}
-	m.Update(keys("s"))
-	m.Update(listing(true))
-	if cur := m.current(); cur == nil || cur.SessionID != fresh || m.selectJobID != "" {
+	if m.Update(keys("s")); m.selectJobID != "" {
+		t.Error("back in the main window, where the session is listed: the highlight must land with the key, not a tick later")
+	}
+	if cur := m.current(); cur == nil || cur.SessionID != fresh {
 		t.Errorf("back in the main window: cursor on %+v, want the new session", cur)
 	}
 }
@@ -294,8 +513,18 @@ func TestOpenByNameShowsEveryMatchToPickFrom(t *testing.T) {
 	m.launchDir, m.dirSel = "/work/a", "/work/a"
 	m.autoOpen = "deploy"
 	m.Update(refresh(m, map[string]string{m.all[1].SessionID: "stopped"}))
-	if m.dirSel != "/work/a" || len(m.view) != 1 || !strings.Contains(m.status, "1 more in the other window") {
+	if m.dirSel != "/work/a" || len(m.view) != 1 || !strings.Contains(m.status, "1 of them in the other window") {
 		t.Errorf("a match in each window, both in the selected directory: selection %q, %d rows, note %q; want it kept, with the active match, and a note for the other", m.dirSel, len(m.view), m.status)
+	}
+
+	// A row that only passes the filter by its path is no match: the note
+	// still tells of the match in the other window.
+	m = openModel(t, "deploy-a", "deploy-b", "x1")
+	m.all[2].CWD = "/src/deploy-tools"
+	m.autoOpen = "deploy"
+	m.Update(refresh(m, map[string]string{m.all[1].SessionID: "stopped"}))
+	if m.stoppedView || len(m.view) != 2 || !strings.Contains(m.status, "1 of them in the other window") {
+		t.Errorf("stopped window = %v, rows %q, note %q; want the main window, and a note for the stopped match", m.stoppedView, shown(m), m.status)
 	}
 
 	// Every match is stopped: the stopped window shows them.

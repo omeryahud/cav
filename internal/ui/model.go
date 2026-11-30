@@ -130,7 +130,8 @@ type (
 	createdMsg struct {
 		jobID  string
 		label  string
-		attach bool // `cav -n -a`: open it once its worker runs
+		attach bool      // `cav -n -a`: open it once its worker runs
+		at     time.Time // when claude returned: the message can wait behind an attach outside tmux
 	}
 	// forkedMsg follows F (fork) or C (clone) — both spawn a new bg session
 	// continuing parentSID's conversation. record distinguishes them: a fork
@@ -141,8 +142,9 @@ type (
 		childJobID string
 		parentSID  string
 		label      string
-		cloneName  string // clone only: the intended "copy-…" name ("" for a fork)
-		record     bool   // true = fork (nest); false = clone (independent)
+		cloneName  string    // clone only: the intended "copy-…" name ("" for a fork)
+		record     bool      // true = fork (nest); false = clone (independent)
+		at         time.Time // when claude returned, as in createdMsg
 	}
 	// worktreeAddedMsg follows W: a git worktree was created at path.
 	worktreeAddedMsg struct {
@@ -211,7 +213,7 @@ type Model struct {
 	editing        string                       // session id that R or L was started on: the prompt acts on it, not on the cursor row
 	openSessions   int                          // sessions open from this cav now (inside tmux cav keeps running)
 	cameFrom       string                       // job the user opened last: it keeps the cursor until the user moves off it
-	handedOff      string                       // job that has the terminal (outside tmux): cav stands still meanwhile
+	openJobs       map[string]int               // job id -> how often it is open from this cav now
 	noListing      bool                         // the last listing failed: what the daemon lists is not known
 	wtChange       worktreeChange               // what W or X just did, kept until a refresh shows the same
 	pendingClone   map[string]string            // jobId -> intended "copy-…" name; the clone stays hidden until it appears under it
@@ -768,7 +770,7 @@ func createCmd(cwd, name, prompt string, ns config.NewSession, timeout time.Dura
 		if label == "" {
 			label = filepath.Base(cwd)
 		}
-		return createdMsg{jobID: jobID, label: label, attach: attach}
+		return createdMsg{jobID: jobID, label: label, attach: attach, at: time.Now()}
 	}
 }
 
@@ -784,7 +786,7 @@ func forkCmd(parentSID, parentJobID, cwd, label, name string, record bool, timeo
 		if err != nil {
 			return actionMsg{err: err}
 		}
-		return forkedMsg{childJobID: childJob, parentSID: parentSID, label: label, cloneName: name, record: record}
+		return forkedMsg{childJobID: childJob, parentSID: parentSID, label: label, cloneName: name, record: record, at: time.Now()}
 	}
 }
 
@@ -820,7 +822,7 @@ func newProjectCmd(cwd, name, prompt, root string, ns config.NewSession, timeout
 		if err != nil {
 			return actionMsg{err: err}
 		}
-		return createdMsg{jobID: jobID, label: name}
+		return createdMsg{jobID: jobID, label: name, at: time.Now()}
 	}
 }
 

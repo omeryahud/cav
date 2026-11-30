@@ -94,13 +94,16 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.leftJob != "" {
 			m.markInUse(msg.leftJob, time.Now())
 			m.openSessions = max(m.openSessions-1, 0)
-		}
-		if msg.leftJob != "" && msg.leftJob == m.handedOff {
-			// cav stood still during the attach: a highlight that waits for
-			// this job (a resume) has had no time yet. Its wait starts now.
-			if m.handedOff = ""; msg.leftJob == m.selectJobID {
-				m.selectBy = time.Now().Add(m.cfg.Timeouts.Command)
+			if n := m.openJobs[msg.leftJob]; n > 1 {
+				m.openJobs[msg.leftJob] = n - 1
+			} else {
+				delete(m.openJobs, msg.leftJob)
 			}
+		}
+		if msg.leftJob != "" && msg.leftJob == m.selectJobID {
+			// Its highlight still waits (a resume): outside tmux cav stood
+			// still for the whole attach, so the wait starts again.
+			m.selectBy = time.Now().Add(m.cfg.Timeouts.Command)
 		}
 		return m, nil // what the action changed on disk starts the next refresh
 
@@ -145,7 +148,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.status = "cloned " + msg.cloneName
 		}
 		m.pendingClone[msg.childJobID] = msg.cloneName
-		m.selectJobID, m.selectBy = msg.childJobID, time.Now().Add(m.cfg.Timeouts.Command)
+		m.selectNew(msg.childJobID, msg.at)
 		m.retireClones()
 		m.keepCursor(m.recompute) // hides a fork that is listed under its parent's name already
 		m.highlightNew(time.Now())
@@ -232,9 +235,10 @@ func (m *Model) handleRefresh(msg refreshResult) tea.Cmd {
 }
 
 // afterKey looks after the session the user came out of once a key was
-// handled. esc (a filter cleared) and o (a sort) change the list under the
-// cursor, so they take the cursor along: moved tells that. Any other key
-// that leaves the cursor elsewhere ends the rule: the user picks rows by hand.
+// handled. esc and enter on an empty search (a filter or a search cleared)
+// and o (a sort) change the list under the cursor, so they take the cursor
+// along: moved tells that. Any other key that leaves the cursor elsewhere
+// ends the rule: the user picks rows by hand.
 func (m *Model) afterKey(wasOnIt bool, key string) (moved bool) {
 	i := slices.IndexFunc(m.view, func(s claude.Session) bool { return m.roster[s.SessionID] == m.cameFrom })
 	switch {
@@ -242,7 +246,7 @@ func (m *Model) afterKey(wasOnIt bool, key string) (moved bool) {
 	case !wasOnIt:
 		m.cameFrom = "" // cav had moved the cursor off it (a highlight)
 	case m.jobID(m.current()) == m.cameFrom:
-	case (key == "esc" || key == "o") && m.mode == modeList && i >= 0:
+	case (key == "esc" || key == "o" || key == "enter") && m.mode == modeList && i >= 0:
 		m.cursor = i
 		return true
 	default:
@@ -331,24 +335,41 @@ func (m *Model) dropConfirmedStops() {
 func (m *Model) handleCreated(msg createdMsg) tea.Cmd {
 	now := time.Now()
 	m.status = "created " + msg.label
-	// "" when the id could not be read: nothing to select
-	m.selectJobID, m.selectBy = msg.jobID, now.Add(m.cfg.Timeouts.Command)
+	m.selectNew(msg.jobID, msg.at)
 	switch {
 	case msg.attach && msg.jobID == "":
 		m.status += ", but cav could not read its job id: not opened"
 	case msg.attach:
-		m.attachJob, m.attachBy = msg.jobID, now.Add(m.cfg.Timeouts.Command)
+		m.attachJob, m.attachBy = msg.jobID, m.waitFrom(msg.at)
 	}
 	m.highlightNew(now)
 	return m.openNew(now)
 }
 
-// highlightNew moves the cursor to the new session once it is listed. It
-// waits while a prompt is open, and gives up after a while: a late jump would surprise.
+// selectNew asks for the highlight of a new session. One whose wait is over
+// already (its message waited behind an attach) leaves a waiting highlight alone.
+func (m *Model) selectNew(jobID string, at time.Time) {
+	if by := m.waitFrom(at); !time.Now().After(by) {
+		m.selectJobID, m.selectBy = jobID, by // "" when the id could not be read: nothing to select
+	}
+}
+
+// waitFrom is when the wait for a new session ends. It counts from when
+// claude returned: outside tmux the message can reach cav long after.
+func (m *Model) waitFrom(at time.Time) time.Time {
+	if at.IsZero() {
+		at = time.Now()
+	}
+	return at.Add(m.cfg.Timeouts.Command)
+}
+
+// highlightNew moves the cursor to the new session once the main window lists
+// it. It waits while a prompt is open, and gives up after a while: a late jump
+// would surprise. Only a job that is open from this cav (a resume) keeps it.
 func (m *Model) highlightNew(now time.Time) {
 	switch i := m.viewIndexByJobID(m.selectJobID); {
 	case m.selectJobID == "":
-	case now.After(m.selectBy) && m.selectJobID != m.handedOff:
+	case now.After(m.selectBy) && m.openJobs[m.selectJobID] == 0:
 		m.selectJobID = ""
 	case i >= 0 && m.mode == modeList && !m.stoppedView:
 		m.cursor, m.previewScroll, m.selectJobID = i, 0, ""
@@ -626,6 +647,7 @@ func (m *Model) handleListKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.stoppedView = !m.stoppedView
 		m.cursor = 0
 		m.recompute()
+		m.highlightNew(time.Now()) // one that waited for the main window lands now, not a tick later
 	case "x":
 		// Single-session power save: stop the highlighted session's process (the
 		// z/Z semantics, one target). It stays in the main pane; ↵ respawns it.
@@ -856,12 +878,13 @@ func (m *Model) openByName(name string) tea.Cmd {
 		m.dirSel = "" // a match lives outside the selected directory
 		m.recompute()
 	}
+	inOtherWindow := func(s claude.Session) bool { return m.isStopped(s) != m.stoppedView }
 	if len(matches) == 0 {
 		m.status = fmt.Sprintf("no session named %q", name)
-	} else if elsewhere := len(matches) - len(m.view); elsewhere > 0 {
-		m.status = fmt.Sprintf("%d sessions match %q: pick one (%d more in the other window, s)", len(matches), name, elsewhere)
+	} else if n := len(matches) - len(slices.DeleteFunc(slices.Clone(matches), inOtherWindow)); n > 0 {
+		m.status = fmt.Sprintf("%d sessions match %q: pick one (%d of them in the other window, s)", len(matches), name, n)
 	} else {
-		m.status = fmt.Sprintf("%d sessions match %q — pick one", len(matches), name)
+		m.status = fmt.Sprintf("%d sessions match %q: pick one", len(matches), name)
 	}
 	return nil
 }
@@ -886,7 +909,14 @@ func (m *Model) openCurrent() tea.Cmd {
 	}
 	m.markInUse(id, time.Now()) // auto-stop: opening counts, even if no refresh sees the attach
 	m.openSessions++
+	if m.openJobs == nil {
+		m.openJobs = map[string]int{}
+	}
+	m.openJobs[id]++
 	m.cameFrom = id
+	if m.selectJobID == id {
+		m.selectJobID = "" // opened by hand: its highlight has nothing left to do
+	}
 	// A session the daemon does not list (stopped, done, dropped) is respawned
 	// first. All others attach as they are. Every way to open runs this script.
 	script, env := claude.OpenShell(id, label, !m.attachesBare(s))
@@ -924,7 +954,6 @@ func (m *Model) openCurrent() tea.Cmd {
 	}
 	// Stepping out never moves the cursor: the exit callback carries only the
 	// back-note.
-	m.handedOff = id
 	return tea.ExecProcess(claude.ShellCmd(script, env), func(error) tea.Msg {
 		return steppedOut(note, id)
 	})
