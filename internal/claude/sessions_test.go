@@ -8,8 +8,6 @@ import (
 	"time"
 )
 
-// sessionHome returns an empty home with a sessions directory, and forgets the
-// processes verified so far.
 // An older claude writes no process records. cav must know, or it would take
 // "no records" for "the records cannot tell" and never respawn a session.
 func TestKeepsRecords(t *testing.T) {
@@ -23,6 +21,8 @@ func TestKeepsRecords(t *testing.T) {
 	}
 }
 
+// sessionHome returns an empty home with a sessions directory, and forgets the
+// processes verified so far.
 func sessionHome(t *testing.T) string {
 	t.Helper()
 	home := t.TempDir()

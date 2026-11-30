@@ -428,7 +428,9 @@ func TestTheCursorStaysOnTheSessionTheUserCameFrom(t *testing.T) {
 		t.Fatalf("after a key that moves nothing: cursor in row %d, want it with the session the user came from in row 1", m.cursor)
 	}
 	// Moving the cursor off it ends it: the user picks rows by hand now.
-	m.Update(keys("k"))
+	if m.Update(keys("k")); m.cameFrom != "" {
+		t.Errorf("the user moved the cursor off the session: came from %q, want the rule ended at once", m.cameFrom)
+	}
 	m.Update(keys("j"))
 	if m.Update(works(0)); !on(1, fresh) {
 		t.Errorf("after the cursor left it and came back: cursor in row %d, want it kept in row 1", m.cursor)
@@ -557,6 +559,9 @@ func TestAPopupThatFailsToOpenIsNotAnOpenSession(t *testing.T) {
 	if strings.Contains(args, "respawn") {
 		t.Error("the daemon lists the session: the open must attach, with no respawn")
 	}
+	if !strings.Contains(args, "-e CAV_JOB=job0") || !strings.Contains(args, "-e CAV_TITLE=a #(touch x) b") {
+		t.Errorf("the popup must get the env of the script (the job, and the title as it is):\n%.300s", args)
+	}
 	if !strings.Contains(args, "-T  a ##(touch x) b ") {
 		t.Errorf("a # in a session name must reach tmux doubled, or tmux runs what follows it:\n%.200s", args)
 	}
@@ -573,7 +578,7 @@ func TestAPopupThatFailsToOpenIsNotAnOpenSession(t *testing.T) {
 	}
 	// The listing failed: "not listed" is not known, so no respawn either.
 	stubLiveRecords(t, nil, true)
-	m.unlisted = true
+	m.noListing = true
 	if m.Update(m.openCurrent()()); respawns() {
 		t.Error("cav does not know what the daemon lists: the open must attach, with no respawn")
 	}
@@ -605,15 +610,15 @@ func TestAFailedListingIsNotAnEmptyOne(t *testing.T) {
 	src := &sessionSource{safetyPoll: time.Minute}
 	m := openModel(t)
 	m.Update(doRefresh(src, "", false))
-	if !m.unlisted || !m.attachesBare(asleep(m)) {
-		t.Errorf("the listing failed: unlisted = %v, bare attach = %v; want both, a respawn needs a listing that works", m.unlisted, m.attachesBare(asleep(m)))
+	if !m.noListing || !m.attachesBare(asleep(m)) {
+		t.Errorf("the listing failed: no listing = %v, bare attach = %v; want both, a respawn needs a listing that works", m.noListing, m.attachesBare(asleep(m)))
 	}
 
 	stubLiveSessions(t, nil, nil) // the daemon answers, and lists neither
 	src.force = true
 	m.Update(doRefresh(src, "", false))
-	if m.unlisted || m.attachesBare(asleep(m)) {
-		t.Errorf("the listing works and does not hold the session: unlisted = %v, bare attach = %v; want neither", m.unlisted, m.attachesBare(asleep(m)))
+	if m.noListing || m.attachesBare(asleep(m)) {
+		t.Errorf("the listing works and does not hold the session: no listing = %v, bare attach = %v; want neither", m.noListing, m.attachesBare(asleep(m)))
 	}
 
 	// The records cannot be read and the listing fails: nothing is known, so
@@ -621,8 +626,8 @@ func TestAFailedListingIsNotAnEmptyOne(t *testing.T) {
 	stubLiveRecords(t, nil, false)
 	stubLiveSessions(t, nil, errors.New("signal: killed"))
 	m.Update(doRefresh(src, "", false))
-	if !m.unlisted || !m.attachesBare(asleep(m)) {
-		t.Errorf("no records and no listing: unlisted = %v, bare attach = %v; want both", m.unlisted, m.attachesBare(asleep(m)))
+	if !m.noListing || !m.attachesBare(asleep(m)) {
+		t.Errorf("no records and no listing: no listing = %v, bare attach = %v; want both", m.noListing, m.attachesBare(asleep(m)))
 	}
 }
 

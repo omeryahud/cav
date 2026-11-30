@@ -107,7 +107,7 @@ type (
 		at          time.Time                 // when the session statuses were read
 		done        time.Time                 // when the refresh finished
 		fromRecords bool                      // the live sessions came from claude's process records, with no CLI call
-		unlisted    bool                      // the last `claude agents` failed: cav does not know what the daemon lists
+		noListing   bool                      // the last `claude agents` failed: cav does not know what the daemon lists
 		events      bool                      // file events drive the refreshes (no polling)
 	}
 	errMsg    struct{ err error }
@@ -211,7 +211,7 @@ type Model struct {
 	editing        string                       // session id that R or L was started on: the prompt acts on it, not on the cursor row
 	openSessions   int                          // sessions open from this cav now (inside tmux cav keeps running)
 	cameFrom       string                       // job the user opened last: it keeps the cursor until the user moves off it
-	unlisted       bool                         // the last listing failed: what the daemon lists is not known
+	noListing      bool                         // the last listing failed: what the daemon lists is not known
 	wtChange       worktreeChange               // what W or X just did, kept until a refresh shows the same
 	pendingClone   map[string]string            // jobId -> intended "copy-…" name; the clone stays hidden until it appears under it
 	pending        *claude.Session              // session awaiting delete confirmation
@@ -427,7 +427,7 @@ func doRefresh(src *sessionSource, launchDir string, watchAttached bool) refresh
 	repoOf, worktrees := scanWorktrees(cwds)
 	rr := refreshResult{sessions: sessions, roster: roster, states: states, live: liveSet,
 		otherCavs: countOtherCavs(), repoOf: repoOf, worktrees: worktrees,
-		workers: workerActivities(sessions, roster, jobRecs), at: at, fromRecords: fromRecords, unlisted: src.failed}
+		workers: workerActivities(sessions, roster, jobRecs), at: at, fromRecords: fromRecords, noListing: src.failed}
 	if watchAttached {
 		rr.attached, rr.watchErr = watchedJobs(listErr, sessions, roster)
 	}

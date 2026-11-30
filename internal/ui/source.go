@@ -47,7 +47,10 @@ func (src *sessionSource) list() (sessions []claude.Session, fromRecords bool, e
 	defer cancel()
 	if !ok || src.polling {
 		sessions, err = liveSessions(ctx)
-		src.failed = err != nil
+		if src.failed = err != nil; !src.failed {
+			// Kept: the next refresh can read the records again and merges with it.
+			src.listing, src.listedAt, src.workers = sessions, time.Now(), workerKey(sessions)
+		}
 		return sessions, false, err
 	}
 	if src.track != nil {

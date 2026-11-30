@@ -255,6 +255,9 @@ func (m *Model) indicators() string {
 			parts = append(parts, "recently entered")
 		}
 	}
+	if m.noListing {
+		parts = append(parts, "claude agents failed: retrying")
+	}
 	if m.stoppedView {
 		parts = append(parts, "s: back to active")
 	} else if n := m.countStopped(); n > 0 {

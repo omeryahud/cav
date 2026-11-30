@@ -95,6 +95,11 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.markInUse(msg.leftJob, time.Now())
 			m.openSessions = max(m.openSessions-1, 0)
 		}
+		if msg.leftJob != "" && msg.leftJob == m.selectJobID {
+			// Outside tmux cav stood still during the attach: the wait for the
+			// resumed session to show starts now.
+			m.selectBy = time.Now().Add(m.cfg.Timeouts.Command)
+		}
 		return m, nil // what the action changed on disk starts the next refresh
 
 	case searchDoneMsg:
@@ -146,9 +151,10 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.KeyMsg:
 		onIt := m.cameFrom != "" && m.jobID(m.current()) == m.cameFrom
+		row, open := m.cursor, m.openSessions
 		model, cmd := m.handleKey(msg)
-		if onIt && m.jobID(m.current()) != m.cameFrom {
-			m.cameFrom = "" // the user moved the cursor off it
+		if m.openSessions == open { // a key that opened a session set cameFrom itself
+			m.afterKey(onIt, row)
 		}
 		return model, cmd
 	}
@@ -222,6 +228,24 @@ func (m *Model) handleRefresh(msg refreshResult) tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
+// afterKey looks after the session the user came out of once a key was
+// handled. A key that changed the list under the cursor (a sort, a filter
+// cleared) takes the cursor along. Any other key that leaves the cursor
+// elsewhere ends the rule: the user picks rows by hand now.
+func (m *Model) afterKey(wasOnIt bool, row int) {
+	i := slices.IndexFunc(m.view, func(s claude.Session) bool { return m.roster[s.SessionID] == m.cameFrom })
+	switch {
+	case m.cameFrom == "":
+	case !wasOnIt:
+		m.cameFrom = "" // cav had moved the cursor off it (a highlight, a resume)
+	case m.jobID(m.current()) == m.cameFrom:
+	case m.cursor == row && m.mode == modeList && i >= 0:
+		m.cursor = i // the list changed under the cursor
+	default:
+		m.cameFrom = ""
+	}
+}
+
 // keepCursor runs a change that can move rows, and puts the cursor back on
 // the session it was on.
 func (m *Model) keepCursor(change func()) {
@@ -249,7 +273,7 @@ func (m *Model) adopt(msg refreshResult) {
 	m.worktrees = msg.worktrees
 	m.keepWorktreeChange()
 	m.states = msg.states
-	m.live, m.unlisted = msg.live, msg.unlisted
+	m.live, m.noListing = msg.live, msg.noListing
 	m.auto.workers, m.auto.attached, m.auto.watchErr = msg.workers, msg.attached, msg.watchErr
 	m.eventMode = msg.events
 	m.unparked.Reload() // another cav may have stopped sessions and marked them to stay here
@@ -319,7 +343,7 @@ func (m *Model) handleCreated(msg createdMsg) tea.Cmd {
 func (m *Model) highlightNew(now time.Time) {
 	switch i := m.viewIndexByJobID(m.selectJobID); {
 	case m.selectJobID == "":
-	case now.After(m.selectBy):
+	case now.After(m.selectBy) && m.openSessions == 0:
 		m.selectJobID = ""
 	case i >= 0 && m.mode == modeList:
 		m.cursor, m.previewScroll, m.selectJobID = i, 0, ""
@@ -595,7 +619,7 @@ func (m *Model) handleListKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.recompute()
 	case "s":
 		m.stoppedView = !m.stoppedView
-		m.cursor = 0
+		m.cursor, m.selectJobID = 0, "" // no highlight later: the user picks rows by hand now
 		m.recompute()
 	case "x":
 		// Single-session power save: stop the highlighted session's process (the
@@ -817,10 +841,14 @@ func (m *Model) openByName(name string) tea.Cmd {
 		}
 	}
 	m.filter = name
-	m.stoppedView = false
+	active := func(s claude.Session) bool { return !m.isStopped(s) }
+	m.stoppedView = len(matches) > 0 && !slices.ContainsFunc(matches, active) // all of them are in the stopped window
 	m.recompute()
-	if len(m.view) < len(matches) && m.dirSel != "" {
-		m.dirSel = "" // some of them live outside the selected directory
+	hidden := func(s claude.Session) bool {
+		return m.isStopped(s) == m.stoppedView && !slices.ContainsFunc(m.view, func(v claude.Session) bool { return v.SessionID == s.SessionID })
+	}
+	if m.dirSel != "" && slices.ContainsFunc(matches, hidden) {
+		m.dirSel = "" // a match lives outside the selected directory
 		m.recompute()
 	}
 	if len(matches) == 0 {
@@ -864,10 +892,8 @@ func (m *Model) openCurrent() tea.Cmd {
 		m.selectJobID, m.selectBy = id, time.Now().Add(m.cfg.Timeouts.Command)
 		note = "↩ resumed " + label
 	}
-	// Inside tmux, open in a disposable scratch session and switch the client to
-	// it: cav keeps rendering in the background, so stepping out (← ends the
-	// attach, the scratch dies, tmux switches back) is instant — no suspend, no
-	// alt-screen re-entry, no repaint.
+	// Inside tmux the session opens beside or over cav (a popup, a pane or a
+	// scratch session), and cav keeps running: stepping out is instant.
 	if m.cfg.Attach.TmuxScratch && os.Getenv("TMUX") != "" {
 		switch m.cfg.Attach.TmuxStyle {
 		case "popup":
@@ -900,7 +926,7 @@ func (m *Model) openCurrent() tea.Cmd {
 // it, a worker of it runs by now, or cav does not know what the daemon lists.
 // A respawn restarts a worker that runs, so it is only for what is known gone.
 func (m *Model) attachesBare(s *claude.Session) bool {
-	if m.unlisted || m.live[s.SessionID] {
+	if m.noListing || m.live[s.SessionID] {
 		return true
 	}
 	runs, known := workerRuns(m.jobID(s))
@@ -958,12 +984,8 @@ func (m *Model) popupAttachCmd(jobID, title, note, script string, env []string) 
 	}
 }
 
-// paneAttachCmd runs the watchdog attach in a new pane splitting cav's own
-// window — the session takes attach.paneSize (default 75%) on the right, cav
-// keeps rendering alongside (it just gets narrower; a resize message follows
-// naturally). Focus moves to the session pane; when the attach ends the pane
-// closes, cav re-expands, and the watcher fires the back-note + re-highlight.
-// Returns nil if the split failed (error surfaced; caller falls back).
+// paneAttachCmd runs the open script in a new pane beside cav (attach.paneSize
+// wide). cav keeps running. It returns nil, with the error set, when the split failed.
 func (m *Model) paneAttachCmd(jobID, note, script string, env []string) tea.Cmd {
 	args := []string{"split-window", "-h", "-l", m.cfg.Attach.PaneSize, "-P", "-F", "#{pane_id}"}
 	if p := os.Getenv("TMUX_PANE"); p != "" {
@@ -1073,9 +1095,8 @@ func (m *Model) openInTmuxScratch(jobID, note, script string, env []string) tea.
 	return watchScratchCmd(name, jobID, note)
 }
 
-// watchScratchCmd resolves once the scratch session ends, restoring the
-// back-note and re-highlighting the session — the tmux-path analogue of the
-// ExecProcess exit callback.
+// watchScratchCmd resolves once the scratch session ends, with the back-note:
+// the tmux analogue of the ExecProcess exit callback.
 func watchScratchCmd(name, jobID, note string) tea.Cmd {
 	return func() tea.Msg {
 		for {

@@ -240,8 +240,11 @@ Between those, the live workers come from the process records and
 (the daemon lists sessions that have none). A listing that fails keeps the
 previous one and is tried again after `listRetry` (10s), not at every
 refresh: under load each try costs seconds. **A failed listing is not an
-empty one**: the refresh says so (`refreshResult.unlisted`), and until a
-listing works cav takes no session for "not listed" (see **Open / resume**).
+empty one**: the refresh says so (`refreshResult.noListing`), the header
+shows `claude agents failed: retrying`, and until a listing works cav takes
+no session for "not listed" (see **Open / resume**). A listing that works
+is kept whichever way it came, also from a refresh that had to ask the CLI
+because the records could not be read: the next refresh merges with it.
 Measured on
 this machine: one `claude` start in 80s, where the polling build started one
 per refresh. A one-second UI tick (`tickMsg`, `needsTick`) does what a refresh
@@ -497,13 +500,14 @@ visible at a glance.
     now navigate the list instead). It's bottom-anchored with an upward offset (`previewScroll`);
     the header shows `↑`/`↑↓`/`↓` for which way more content exists, and the offset
     resets to the bottom whenever the selected session changes.
-- **Open / resume** (`↵` or `→`) branches on whether the session has a **live
-  worker** (`attachesBare`): the `live` set from `doRefresh`, which holds every
+- **Open / resume** (`↵` or `→`) attaches as it is, or respawns first
+  (`attachesBare`). It attaches when the session is in the `live` set from
+  `doRefresh`, which holds every
   session the daemon lists, **also the ones with no process** (a bare attach
   wakes those, and that is most sessions on a normal day: 14 of 18 when
   measured), or a worker record that shows a process at that moment
   (`workerRuns`: the list can be one refresh behind for a session that was
-  just made), or cav cannot tell: the last listing failed (`m.unlisted`), or
+  just made), or cav cannot tell: the last listing failed (`m.noListing`), or
   the process records are there but cannot be read now (`recordsKept`, a
   `ps` that was cut off). Only a session that is known to be neither listed
   nor running is respawned. `openCurrent` picks once
@@ -559,7 +563,10 @@ visible at a glance.
     The `selectJobID` highlight-on-appear mechanism belongs to create, fork
     and clone, which target new sessions, and to a resume from the stopped
     window: the main window does not list that session yet, so the cursor
-    goes to it when it shows there.
+    goes to it when it shows there. That wait does not run out while a
+    session is open from this cav, and it starts again at the step-out:
+    outside tmux cav stands still for the whole attach. `s` drops a
+    highlight that still waits.
   - **No live worker** (stopped / done / sleep-dropped: the daemon does not
     list the job. On older claude a bare `claude attach` then failed with
     "No job matching"; 2.1.332 wakes the job, see the warning above) → opened with
@@ -806,9 +813,13 @@ visible at a glance.
   moves must not put a neighbor under the cursor: enter goes back into the
   same session. That holds wherever the session goes: to the stopped rows
   at the end when auto-stop stops it (the list then moves to it, which is
-  the price), and under a new session id after a `/branch`. It ends when
-  the user moves the cursor off it; a key that moves nothing (a second `←`
-  after stepping out) changes nothing. When the session leaves the view
+  the price), and under a new session id after a `/branch`. The keys
+  (`afterKey`): a key that moves nothing (a second `←` after stepping out)
+  changes nothing; a key that changes the list under the cursor (esc
+  clears a filter, `o` sorts) takes the cursor along; a key that moves the
+  cursor off it ends the rule, and so does the first key after cav itself
+  moved the cursor off it (a highlight). A key that opens a session sets
+  the rule for that one. When the session leaves the view
   (`d`) the cursor stays on its row. Hiding a fork also keeps the cursor on
   its session. `R` and `L` act on the
   session they were started on (`m.editing`; the labels prompt names it),
@@ -864,8 +875,9 @@ visible at a glance.
   selection goes to `all` first. The open is exactly
   like pressing `↵` on it: respawn if stopped, watchdog, title, and stepping
   out lands back in cav with it highlighted. No or many matches → the list
-  opens with the filter pre-set to `<name>` and a status note (and with
-  every directory shown when a match lives outside the selected one), so
+  opens with the filter pre-set to `<name>` and a status note, with every
+  match on the screen (all directories when one lives outside the selected
+  one, the stopped window when all of them are stopped), so
   you're one keystroke from done. `-h`/`--help` prints usage; `-o` with no name exits 2.)
   · `cav -n <name> [-a]` (`--new`: create a session **in the current dir** at
   startup — Init fires `createCmd` alongside the first refresh; the session is
