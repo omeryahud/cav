@@ -131,19 +131,27 @@ func TestWorkerRunsLooksAtTheRecordsNow(t *testing.T) {
 	if !m.hasWorker(&fresh) {
 		t.Error("a session with a worker record must count as live before the list shows it")
 	}
-	// The list can be behind the other way too: a worker that was just stopped.
+	// The daemon lists sessions that have no process: a bare attach opens them.
+	home := t.TempDir()
+	t.Setenv("HOME", home)
 	m.roster[fresh.SessionID] = "bbbb0001"
 	m.live[fresh.SessionID] = true
+	writeJobState(t, home, "bbbb0001", `{"state":"blocked"}`)
+	if !m.hasWorker(&fresh) {
+		t.Error("listed with no process: the open must attach as it always did, with no respawn")
+	}
+	// The list can be behind the other way too: a worker that was just stopped.
+	writeJobState(t, home, "bbbb0001", `{"state":"stopped"}`)
 	if m.hasWorker(&fresh) {
-		t.Error("the records show no worker: the open must respawn, whatever the list says")
+		t.Error("stopped by now, and no process: the open must respawn, whatever the list says")
 	}
 
 	stubLiveRecords(t, nil, false) // the records cannot tell (an older claude)
 	if !m.hasWorker(&fresh) {
-		t.Error("with no records the list decides: it shows a worker")
+		t.Error("the records cannot tell: the list decides, and a job record that lags must not lead to a respawn")
 	}
 	if m.live[fresh.SessionID] = false; m.hasWorker(&fresh) {
-		t.Error("with no records the list decides: it shows no worker")
+		t.Error("the records cannot tell: the list decides, and it shows no worker")
 	}
 }
 

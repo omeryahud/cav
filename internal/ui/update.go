@@ -877,12 +877,18 @@ func (m *Model) openCurrent() tea.Cmd {
 	})
 }
 
-// hasWorker reports whether s can be attached as it is. The list can be one
-// refresh behind (a session just made, a worker just stopped), so the process
-// records decide when they can tell.
+// hasWorker reports whether s can be attached as it is, with no respawn: the
+// daemon lists it. The list can be one refresh behind, so a worker that runs
+// by now counts, and a job that was stopped by now does not.
 func (m *Model) hasWorker(s *claude.Session) bool {
-	if runs, known := workerRuns(m.jobID(s)); known {
-		return runs
+	job := m.jobID(s)
+	runs, known := workerRuns(job)
+	if runs {
+		return true
+	}
+	// Only with no process for sure: a respawn must never hit a live worker.
+	if rec, ok := claude.ReadJob(job); known && ok && rec.State == "stopped" {
+		return false
 	}
 	return m.live[s.SessionID]
 }

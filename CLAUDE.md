@@ -487,12 +487,18 @@ visible at a glance.
     the header shows `↑`/`↑↓`/`↓` for which way more content exists, and the offset
     resets to the bottom whenever the selected session changes.
 - **Open / resume** (`↵` or `→`) branches on whether the session has a **live
-  worker** (`hasWorker`). The process records are read at that moment and
-  decide when they can tell (`workerRuns`), because the list can be one
-  refresh behind both ways: a session that was just made (a respawn would hit
-  a worker that is starting) and a worker that was just stopped (a bare
-  attach fails with "No job matching"). Only when the records cannot tell
-  does the `live` set from `doRefresh` decide. It refuses with a note while
+  worker** (`hasWorker`): the `live` set from `doRefresh`, which holds every
+  session the daemon lists, **also the ones with no process** (a bare attach
+  opens those, and that is most sessions on a normal day: 14 of 18 when
+  measured). The list can be one refresh behind, so two things are read at
+  that moment. A worker record that shows a process (`workerRuns`) counts as
+  live: the session was just made, and a respawn would hit a worker that is
+  starting. A job record that says `stopped`, with the records showing no
+  process, counts as not live: the worker was just stopped, and a bare
+  attach fails with "No job matching". ⚠️ Do not let "the records show no
+  process" alone mean "respawn": that sends most sessions through
+  `claude respawn`. And never respawn on the job record alone: it can lag,
+  and a respawn must not hit a live worker. It refuses with a note while
   an auto-stop round is stopping that very session (`whyNotOpen`): the attach
   would be cut off under the user.
   - **Inside tmux** (`$TMUX` set, `attach.tmuxScratch` on — the default), the
