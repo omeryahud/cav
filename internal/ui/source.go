@@ -49,7 +49,7 @@ func (src *sessionSource) list() (sessions []claude.Session, fromRecords bool, e
 		sessions, err = liveSessions(ctx)
 		if src.failed = err != nil; !src.failed {
 			// Kept: the next refresh can read the records again and merges with it.
-			src.listing, src.listedAt, src.workers = sessions, time.Now(), workerKey(sessions)
+			src.listing, src.listedAt, src.workers, src.force = sessions, time.Now(), workerKey(sessions), false
 		}
 		return sessions, false, err
 	}

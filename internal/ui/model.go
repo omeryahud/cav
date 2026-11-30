@@ -211,6 +211,7 @@ type Model struct {
 	editing        string                       // session id that R or L was started on: the prompt acts on it, not on the cursor row
 	openSessions   int                          // sessions open from this cav now (inside tmux cav keeps running)
 	cameFrom       string                       // job the user opened last: it keeps the cursor until the user moves off it
+	handedOff      string                       // job that has the terminal (outside tmux): cav stands still meanwhile
 	noListing      bool                         // the last listing failed: what the daemon lists is not known
 	wtChange       worktreeChange               // what W or X just did, kept until a refresh shows the same
 	pendingClone   map[string]string            // jobId -> intended "copy-…" name; the clone stays hidden until it appears under it

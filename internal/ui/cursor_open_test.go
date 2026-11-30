@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/omeryahud/cav/internal/claude"
@@ -51,24 +52,79 @@ func worksAbove(m *Model, listing func(bool) refreshResult, sid string) refreshR
 func TestResumeWithThePlainHandoffPutsTheCursorOnTheSession(t *testing.T) {
 	for _, order := range []string{"the step-out first", "the refresh first"} {
 		m, old, fresh, listing := stoppedModel(t)
-		m.cfg.Timeouts.Command = 20 * time.Millisecond
-		if _, cmd := m.Update(enterKey()); cmd == nil || m.stoppedView || m.cursor != 0 {
+		if _, cmd := m.Update(enterKey()); cmd == nil || m.stoppedView || m.cursor != 0 || m.handedOff != "job1" {
 			t.Fatalf("setup: the resume should start and show the main window from the top, cursor in row %d", m.cursor)
 		}
-		time.Sleep(40 * time.Millisecond) // the user is inside the session: no Update runs
+		m.selectBy = time.Now().Add(-time.Second) // the user was inside the session for longer than the wait
 		if order == "the step-out first" {
 			m.Update(steppedOut("↩ resumed fresh", "job1"))
+			m.Update(tea.KeyMsg{Type: tea.KeyLeft}) // a second ←, before the session shows
 			m.Update(worksAbove(m, listing, old))
 		} else {
 			m.Update(worksAbove(m, listing, old))
 			m.Update(steppedOut("↩ resumed fresh", "job1"))
 		}
-		if cur := m.current(); cur == nil || cur.SessionID != fresh {
+		if cur := m.current(); cur == nil || cur.SessionID != fresh || m.handedOff != "" {
 			t.Errorf("%s: cursor in row %d, want it on the resumed session", order, m.cursor)
+		}
+		m.Update(worksAbove(m, listing, fresh)) // it works and sorts to the top
+		if cur := m.current(); cur == nil || cur.SessionID != fresh {
+			t.Errorf("%s: the list was sorted again: cursor in row %d, want it with the resumed session", order, m.cursor)
 		}
 		if m.Update(enterKey()); opened(m, old) {
 			t.Errorf("%s: enter after stepping out opened the neighbor", order)
 		}
+	}
+}
+
+// The highlight of a new session gives up on time also while another session
+// is open from this cav: a pane can stay open for hours, and a jump that late
+// would land under the user's next key.
+func TestAHighlightGivesUpOnTimeWhileAnotherSessionIsOpen(t *testing.T) {
+	for _, how := range []string{"in a pane", "with the terminal handed over"} {
+		m, _, listing := attachModel(t)
+		m.Update(listing(true))
+		m.cursor = 0
+		if how == "in a pane" {
+			m.openSessions = 1 // cav keeps running beside it
+		} else if cmd := m.openCurrent(); cmd == nil || m.handedOff != "job0" {
+			t.Fatalf("setup: the open should hand the terminal over, to %q", m.handedOff)
+		}
+		m.Update(createdMsg{jobID: "job9", label: "elsewhere"}) // made meanwhile, not in this view
+		m.selectBy = time.Now().Add(-time.Second)
+		if how != "in a pane" {
+			m.Update(steppedOut("", "job0")) // the step-out starts the wait again only for the job that was left
+		}
+		m.status = ""
+		if m.Update(tickMsg{}); m.selectJobID != "" || m.needsTick() {
+			t.Errorf("%s: after its time the highlight still waits for %q; want it given up", how, m.selectJobID)
+		}
+	}
+}
+
+// While the user types in the filter the list changes under the cursor with
+// every key. The cursor stays a row there: enter opens the row it shows.
+func TestTypingInTheFilterDoesNotPullTheCursorToTheSessionTheUserCameFrom(t *testing.T) {
+	m := openModel(t, "alpha", "zzq-1", "zzq-2")
+	m.input = textinput.New()
+	m.refreshes = make(chan refreshResult)
+	close(m.refreshes)
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("TMUX", "")
+	rr := refreshResult{sessions: m.all, roster: claude.Roster{}, states: map[string]string{}, live: map[string]bool{}}
+	for i, s := range m.all {
+		rr.roster[s.SessionID], rr.live[s.SessionID] = "job"+string(rune('0'+i)), true
+	}
+	m.Update(rr)
+	m.cursor = 1
+	if cmd := m.openCurrent(); cmd == nil || m.cameFrom != "job1" {
+		t.Fatalf("setup: zzq-1 should open, came from %q", m.cameFrom)
+	}
+	m.Update(steppedOut("← back from zzq-1", "job1"))
+	m.Update(keys("/"))
+	m.Update(keys("q")) // alpha goes: zzq-1 is in row 0 now, zzq-2 in row 1
+	if cur := m.current(); len(m.view) != 2 || m.cursor != 1 || cur == nil || cur.Name != "zzq-2" || m.cameFrom != "" {
+		t.Errorf("typed in the filter: %d rows, cursor in row %d, came from %q; want the cursor kept in row 1 and the rule ended", len(m.view), m.cursor, m.cameFrom)
 	}
 }
 
@@ -111,8 +167,46 @@ func TestAFailedResumeLeavesTheStoppedWindowAlone(t *testing.T) {
 	m.Update(steppedOut("↩ resumed fresh", "job1")) // it did not start
 	m.Update(keys("s"))                             // the user goes for the other stopped session
 	m.cursor = other
-	if m.Update(tickMsg{}); m.cursor != other || m.selectJobID != "" {
-		t.Errorf("a tick moved the cursor to row %d, highlight still waiting for %q; want the row the user picked", m.cursor, m.selectJobID)
+	if m.Update(tickMsg{}); m.cursor != other {
+		t.Errorf("a tick moved the cursor to row %d in the stopped window; want the row the user picked", m.cursor)
+	}
+}
+
+// A session made while the stopped window shows (F or C on a stopped one) is
+// highlighted when the user is back in the main window.
+func TestASessionMadeFromTheStoppedWindowIsHighlightedInTheMainOne(t *testing.T) {
+	m, fresh, listing := attachModel(t)
+	m.Update(listing(false))
+	m.Update(keys("s"))
+	m.Update(createdMsg{jobID: "job1", label: "fresh"})
+	m.Update(listing(true))
+	if m.selectJobID != "job1" {
+		t.Fatalf("the stopped window shows: the highlight must wait, still waiting for %q", m.selectJobID)
+	}
+	m.Update(keys("s"))
+	m.Update(listing(true))
+	if cur := m.current(); cur == nil || cur.SessionID != fresh || m.selectJobID != "" {
+		t.Errorf("back in the main window: cursor on %+v, want the new session", cur)
+	}
+}
+
+// tab changes the directory, and with it the whole list: the cursor starts at
+// the top there, from whichever row it came.
+func TestTabEndsTheRuleFromAnyRow(t *testing.T) {
+	for _, row := range []int{0, 1} {
+		m, _, listing := attachModel(t)
+		m.all[0].CWD, m.all[1].CWD = "/work/a", "/work/b"
+		m.launchDir = "/work"
+		m.Update(listing(true))
+		m.cursor = row
+		if cmd := m.openCurrent(); cmd == nil {
+			t.Fatalf("setup: row %d should open", row)
+		}
+		m.Update(steppedOut("← back", m.cameFrom))
+		m.Update(tea.KeyMsg{Type: tea.KeyTab})
+		if on := m.cameFrom != "" && m.jobID(m.current()) == m.cameFrom; m.cursor != 0 || (m.cameFrom != "" && !on) {
+			t.Errorf("tab from row %d: cursor in row %d, came from %q; want the top row, and no rule for a session the cursor is not on", row, m.cursor, m.cameFrom)
+		}
 	}
 }
 
@@ -200,8 +294,8 @@ func TestOpenByNameShowsEveryMatchToPickFrom(t *testing.T) {
 	m.launchDir, m.dirSel = "/work/a", "/work/a"
 	m.autoOpen = "deploy"
 	m.Update(refresh(m, map[string]string{m.all[1].SessionID: "stopped"}))
-	if m.dirSel != "/work/a" || len(m.view) != 1 {
-		t.Errorf("a match in each window, both in the selected directory: selection %q, %d rows; want it kept, with the active match", m.dirSel, len(m.view))
+	if m.dirSel != "/work/a" || len(m.view) != 1 || !strings.Contains(m.status, "1 more in the other window") {
+		t.Errorf("a match in each window, both in the selected directory: selection %q, %d rows, note %q; want it kept, with the active match, and a note for the other", m.dirSel, len(m.view), m.status)
 	}
 
 	// Every match is stopped: the stopped window shows them.
@@ -246,12 +340,14 @@ func TestAListingFromTheFallbackPathIsKept(t *testing.T) {
 		t.Fatalf("setup: the listing failed: no listing = %v, want a bare attach", m.noListing)
 	}
 
-	stubLiveRecords(t, nil, false) // ps is cut off once, and the CLI answers
-	stubLiveSessions(t, []claude.Session{w, listedAsleep}, nil)
+	w2 := worker("cccc0001", "idle") // a worker that started meanwhile
+	stubLiveRecords(t, nil, false)   // ps is cut off once, and the CLI answers
+	stubLiveSessions(t, []claude.Session{w, w2, listedAsleep}, nil)
+	src.listedAt, src.force = time.Now().Add(-time.Hour), true // the last try is long ago, and the user pressed r
 	m.Update(doRefresh(src, "", false))
 
-	stubLiveRecords(t, []claude.Session{w}, true) // the records answer again
-	asked := stubLiveSessions(t, []claude.Session{w, listedAsleep}, nil)
+	stubLiveRecords(t, []claude.Session{w, w2}, true) // the records answer again
+	asked := stubLiveSessions(t, []claude.Session{w, w2, listedAsleep}, nil)
 	m.Update(doRefresh(src, "", false))
 	if m.noListing || !m.live["bbbb0001-sid"] || !m.attachesBare(asleep(m)) || *asked != 0 {
 		t.Errorf("no listing = %v, listed = %v, bare attach = %v, claude asked %d times; want the kept listing, and no new question",

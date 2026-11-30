@@ -95,10 +95,12 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.markInUse(msg.leftJob, time.Now())
 			m.openSessions = max(m.openSessions-1, 0)
 		}
-		if msg.leftJob != "" && msg.leftJob == m.selectJobID {
-			// Outside tmux cav stood still during the attach: the wait for the
-			// resumed session to show starts now.
-			m.selectBy = time.Now().Add(m.cfg.Timeouts.Command)
+		if msg.leftJob != "" && msg.leftJob == m.handedOff {
+			// cav stood still during the attach: a highlight that waits for
+			// this job (a resume) has had no time yet. Its wait starts now.
+			if m.handedOff = ""; msg.leftJob == m.selectJobID {
+				m.selectBy = time.Now().Add(m.cfg.Timeouts.Command)
+			}
 		}
 		return m, nil // what the action changed on disk starts the next refresh
 
@@ -151,10 +153,11 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.KeyMsg:
 		onIt := m.cameFrom != "" && m.jobID(m.current()) == m.cameFrom
-		row, open := m.cursor, m.openSessions
+		open := m.openSessions
 		model, cmd := m.handleKey(msg)
-		if m.openSessions == open { // a key that opened a session set cameFrom itself
-			m.afterKey(onIt, row)
+		// A key that opened a session set cameFrom itself.
+		if m.openSessions == open && m.afterKey(onIt, msg.String()) {
+			cmd = tea.Batch(cmd, m.ensurePreview()) // the cursor went along: the preview too
 		}
 		return model, cmd
 	}
@@ -229,21 +232,23 @@ func (m *Model) handleRefresh(msg refreshResult) tea.Cmd {
 }
 
 // afterKey looks after the session the user came out of once a key was
-// handled. A key that changed the list under the cursor (a sort, a filter
-// cleared) takes the cursor along. Any other key that leaves the cursor
-// elsewhere ends the rule: the user picks rows by hand now.
-func (m *Model) afterKey(wasOnIt bool, row int) {
+// handled. esc (a filter cleared) and o (a sort) change the list under the
+// cursor, so they take the cursor along: moved tells that. Any other key
+// that leaves the cursor elsewhere ends the rule: the user picks rows by hand.
+func (m *Model) afterKey(wasOnIt bool, key string) (moved bool) {
 	i := slices.IndexFunc(m.view, func(s claude.Session) bool { return m.roster[s.SessionID] == m.cameFrom })
 	switch {
-	case m.cameFrom == "":
+	case m.cameFrom == "" || m.selectJobID == m.cameFrom: // none, or it is still to show (a resume)
 	case !wasOnIt:
-		m.cameFrom = "" // cav had moved the cursor off it (a highlight, a resume)
+		m.cameFrom = "" // cav had moved the cursor off it (a highlight)
 	case m.jobID(m.current()) == m.cameFrom:
-	case m.cursor == row && m.mode == modeList && i >= 0:
-		m.cursor = i // the list changed under the cursor
+	case (key == "esc" || key == "o") && m.mode == modeList && i >= 0:
+		m.cursor = i
+		return true
 	default:
 		m.cameFrom = ""
 	}
+	return false
 }
 
 // keepCursor runs a change that can move rows, and puts the cursor back on
@@ -343,9 +348,9 @@ func (m *Model) handleCreated(msg createdMsg) tea.Cmd {
 func (m *Model) highlightNew(now time.Time) {
 	switch i := m.viewIndexByJobID(m.selectJobID); {
 	case m.selectJobID == "":
-	case now.After(m.selectBy) && m.openSessions == 0:
+	case now.After(m.selectBy) && m.selectJobID != m.handedOff:
 		m.selectJobID = ""
-	case i >= 0 && m.mode == modeList:
+	case i >= 0 && m.mode == modeList && !m.stoppedView:
 		m.cursor, m.previewScroll, m.selectJobID = i, 0, ""
 		m.prevAt = time.Time{} // load the preview of the newly selected session now
 	}
@@ -619,7 +624,7 @@ func (m *Model) handleListKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.recompute()
 	case "s":
 		m.stoppedView = !m.stoppedView
-		m.cursor, m.selectJobID = 0, "" // no highlight later: the user picks rows by hand now
+		m.cursor = 0
 		m.recompute()
 	case "x":
 		// Single-session power save: stop the highlighted session's process (the
@@ -853,6 +858,8 @@ func (m *Model) openByName(name string) tea.Cmd {
 	}
 	if len(matches) == 0 {
 		m.status = fmt.Sprintf("no session named %q", name)
+	} else if elsewhere := len(matches) - len(m.view); elsewhere > 0 {
+		m.status = fmt.Sprintf("%d sessions match %q: pick one (%d more in the other window, s)", len(matches), name, elsewhere)
 	} else {
 		m.status = fmt.Sprintf("%d sessions match %q — pick one", len(matches), name)
 	}
@@ -917,6 +924,7 @@ func (m *Model) openCurrent() tea.Cmd {
 	}
 	// Stepping out never moves the cursor: the exit callback carries only the
 	// back-note.
+	m.handedOff = id
 	return tea.ExecProcess(claude.ShellCmd(script, env), func(error) tea.Msg {
 		return steppedOut(note, id)
 	})

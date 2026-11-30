@@ -47,8 +47,8 @@ func TestOpenByNameNoMatchFallsBackToFilter(t *testing.T) {
 	if m.autoOpen != "" {
 		t.Error("autoOpen should be consumed one-shot")
 	}
-	if m.filter != "zzz" {
-		t.Errorf("filter = %q, want %q", m.filter, "zzz")
+	if m.filter != "zzz" || m.stoppedView {
+		t.Errorf("filter = %q, stopped window = %v; want the filter %q on the main window", m.filter, m.stoppedView, "zzz")
 	}
 	if !strings.Contains(m.status, "no session named") {
 		t.Errorf("status = %q, want a no-session note", m.status)

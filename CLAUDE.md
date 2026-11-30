@@ -563,10 +563,12 @@ visible at a glance.
     The `selectJobID` highlight-on-appear mechanism belongs to create, fork
     and clone, which target new sessions, and to a resume from the stopped
     window: the main window does not list that session yet, so the cursor
-    goes to it when it shows there. That wait does not run out while a
-    session is open from this cav, and it starts again at the step-out:
-    outside tmux cav stands still for the whole attach. `s` drops a
-    highlight that still waits.
+    goes to it when it shows there. Outside tmux cav stands still for the
+    whole attach (`m.handedOff` is the job that has the terminal): the wait
+    of a highlight for that job does not run out meanwhile, and starts again
+    at the step-out. ⚠️ Only for that job: with a pane open for hours, the
+    highlight of any other new session must still give up on time, or the
+    cursor jumps to it much later. A highlight acts in the main window only.
   - **No live worker** (stopped / done / sleep-dropped: the daemon does not
     list the job. On older claude a bare `claude attach` then failed with
     "No job matching"; 2.1.332 wakes the job, see the warning above) → opened with
@@ -815,11 +817,12 @@ visible at a glance.
   at the end when auto-stop stops it (the list then moves to it, which is
   the price), and under a new session id after a `/branch`. The keys
   (`afterKey`): a key that moves nothing (a second `←` after stepping out)
-  changes nothing; a key that changes the list under the cursor (esc
-  clears a filter, `o` sorts) takes the cursor along; a key that moves the
-  cursor off it ends the rule, and so does the first key after cav itself
-  moved the cursor off it (a highlight). A key that opens a session sets
-  the rule for that one. When the session leaves the view
+  changes nothing; esc (it clears a filter) and `o` (it sorts) change the
+  list under the cursor, so they take the cursor along; any other key that
+  leaves the cursor elsewhere ends the rule (`j`, tab, a letter typed in the
+  filter), and so does the first key after cav itself moved the cursor off
+  it (a highlight), unless the session is still to show (a resume). A key
+  that opens a session sets the rule for that one. When the session leaves the view
   (`d`) the cursor stays on its row. Hiding a fork also keeps the cursor on
   its session. `R` and `L` act on the
   session they were started on (`m.editing`; the labels prompt names it),
@@ -875,9 +878,10 @@ visible at a glance.
   selection goes to `all` first. The open is exactly
   like pressing `↵` on it: respawn if stopped, watchdog, title, and stepping
   out lands back in cav with it highlighted. No or many matches → the list
-  opens with the filter pre-set to `<name>` and a status note, with every
-  match on the screen (all directories when one lives outside the selected
-  one, the stopped window when all of them are stopped), so
+  opens with the filter pre-set to `<name>` and a status note, with the
+  matches on the screen (all directories when one lives outside the
+  selected one, the stopped window when all of them are stopped, and the
+  note counts the ones in the other window), so
   you're one keystroke from done. `-h`/`--help` prints usage; `-o` with no name exits 2.)
   · `cav -n <name> [-a]` (`--new`: create a session **in the current dir** at
   startup — Init fires `createCmd` alongside the first refresh; the session is
