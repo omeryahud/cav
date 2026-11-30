@@ -2,6 +2,7 @@ package claude
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -117,5 +118,12 @@ func TestDefaultBranch(t *testing.T) {
 	}
 	if wts, ok := Worktrees(filepath.Join(t.TempDir(), "gone")); !ok || wts != nil {
 		t.Errorf("the repo is gone: Worktrees = %v, %v; want none, and that is an answer", wts, ok)
+	}
+	file := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(file, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := Worktrees(filepath.Join(file, "sub")); ok {
+		t.Error("a directory cav cannot look at is not a repo that is gone: that is no answer")
 	}
 }

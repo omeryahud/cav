@@ -373,12 +373,19 @@ visible at a glance.
   an answer. Each half of the git scan of one refresh (`reposOf`,
   `worktreesOf`) has a budget (`gitBudget`, 5s, `gitTimer`): past it that
   half asks no more and shows what it knows, so a git that hangs costs one
-  wait per refresh, not one per directory. Directories cav has not asked
+  wait per refresh, not one per directory. git is asked once per directory,
+  however many sessions share it. Directories cav has not asked
   about yet come first, and the ones that gave an empty answer last, so one
   directory where git hangs for good cannot keep new ones out of the tree.
+  A new repo whose worktree list gives no answer is known from then on, with
+  no worktrees, and only a full scan asks again: asked at every refresh, it
+  would keep later repos out and the loop would never rest.
   When the budget ended before a new directory or repo was asked about
   (`wtScanShort`), the next refresh comes after `scanRetry` (2s) at the
-  latest, and asks only about what is new.
+  latest. That is before the next full scan is due unless git took very
+  long, so it asks only about what is new. A repo cav knows whose
+  `git worktree list` hangs now can still keep the repos sorted after it
+  from being listed again by a full scan: they keep their old lists.
   All git access is in `internal/claude/git.go` (`RepoRoot`, `MainRoot`,
   `Worktrees`, `DefaultBranch`, `BranchAt`, `AddWorktree`, `RemoveWorktree`);
   `execGit` is a package var the tests stub, with a real-git integration test
@@ -489,16 +496,19 @@ visible at a glance.
 - **Open / resume** (`↵` or `→`) branches on whether the session has a **live
   worker** (`hasWorker`): the `live` set from `doRefresh`, which holds every
   session the daemon lists, **also the ones with no process** (a bare attach
-  opens those, and that is most sessions on a normal day: 14 of 18 when
-  measured). The list can be one refresh behind, so two things are read at
-  that moment. A worker record that shows a process (`workerRuns`) counts as
-  live: the session was just made, and a respawn would hit a worker that is
-  starting. A job record that says `stopped`, with the records showing no
-  process, counts as not live: the worker was just stopped, and a bare
-  attach fails with "No job matching". ⚠️ Do not let "the records show no
-  process" alone mean "respawn": that sends most sessions through
-  `claude respawn`. And never respawn on the job record alone: it can lag,
-  and a respawn must not hit a live worker. It refuses with a note while
+  wakes those, and that is most sessions on a normal day: 14 of 18 when
+  measured), or a worker record that shows a process at that moment
+  (`workerRuns`: the list can be one refresh behind for a session that was
+  just made). Only a session that neither shows is respawned.
+  ⚠️ `claude respawn` **forces a restart** (read in the 2.1.332 binary: it
+  stops a live worker first, and it skips the checks a wake makes, so a
+  session whose transcript is gone runs its first prompt again). A bare
+  `claude attach` wakes a job with no process and leaves a live worker
+  alone. So never let anything but "not listed and no worker" mean
+  "respawn": not "the records show no process" (that is most sessions) and
+  not the job record (it can lag). On 2.1.332 the attach alone may be enough
+  for every session; cav keeps the respawn for unlisted ones because that
+  path is the one proven in daily use. It refuses with a note while
   an auto-stop round is stopping that very session (`whyNotOpen`): the attach
   would be cut off under the user.
   - **Inside tmux** (`$TMUX` set, `attach.tmuxScratch` on — the default), the
@@ -537,8 +547,9 @@ visible at a glance.
     with no `selectJob`, so the highlight stays wherever the user has it.
     The `selectJobID` highlight-on-appear mechanism belongs to create, fork,
     and clone only, which target new sessions rather than a step-out.
-  - **No live worker** (stopped / done / sleep-dropped — the daemon has released
-    the job, so bare `claude attach` errors with "No job matching") → opened with
+  - **No live worker** (stopped / done / sleep-dropped: the daemon does not
+    list the job. On older claude a bare `claude attach` then failed with
+    "No job matching"; 2.1.332 wakes the job, see the warning above) → opened with
     `ResumeAttachCmd`: `claude respawn <jobId> && claude attach <jobId>`. `respawn`
     restarts the session **in place** (same job id, from the stored
     respawnFlags/resumeSessionId), after which attach succeeds — the same revive
@@ -773,11 +784,17 @@ visible at a glance.
   under the typed name** (`pendingClone` jobId to wanted-name, checked by
   `hiddenPendingClone` in `recompute`, retired in the refresh handler once the
   name matches so a later `R`-rename can't re-hide it), then highlights it.
-- **Prompts and the cursor.** The cursor is on a session, not on a row: a
-  refresh that sorts the list again (a status change moves a row to another
-  bucket) takes the cursor along (`keepCursor`, also when a fork is hidden),
-  so enter opens the session that was highlighted. Only when that session
-  left the view does the cursor stay on its row. `R` and `L` act on the
+- **Prompts and the cursor.** The cursor is a row. A refresh that sorts the
+  list again (a status change moves a session to another bucket) leaves the
+  cursor on its row, so a list that is left alone never scrolls by itself.
+  One exception: **the session the user opened last keeps the cursor**
+  (`m.cameFrom`, set in `openCurrent`, cleared by the next key; `keepCursor`
+  in `handleRefresh`). Stepping out of a session that then ends its turn
+  and moves must not put a neighbor under the cursor: enter goes back into
+  the same session. Even then the cursor stays on its row when that session
+  left the view (`d`) or was stopped just now (auto-stop): a stopped session
+  goes to the end of the list, and the list must not jump there. Hiding a
+  fork also keeps the cursor on its session. `R` and `L` act on the
   session they were started on (`m.editing`; the labels prompt names it),
   like `d` and `x` (`m.pending`) and `F` and `C` (`m.newParent`). The
   highlight of a new session (`highlightNew`) waits while any prompt is open
@@ -823,9 +840,12 @@ visible at a glance.
   (`--open`: resolve `<name>` against display names — renames included,
   case-insensitive; exact match, else unique prefix, else unique substring
   (`resolveByName`), and **open that session** on the first refresh
-  (`openNamed`; when a prompt or another session is open by then, the
-  one-second tick opens it once nothing is in the way, and gives the open up
-  with a note after `timeouts.commandMs`), exactly
+  (`openNamed`). The wait starts with that refresh and ends after
+  `timeouts.commandMs` with a note: while a prompt or another session is
+  open, or while no session is listed at all, the one-second tick tries
+  again. A session the user opened by hand meanwhile is not opened a second
+  time. When the session lives outside the directory cav starts in, the
+  selection goes to `all` first. The open is exactly
   like pressing `↵` on it: respawn if stopped, watchdog, title, and stepping
   out lands back in cav with it highlighted. No or many matches → the list
   opens with the filter pre-set to `<name>` and a status note, so you're one

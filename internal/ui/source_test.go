@@ -119,10 +119,8 @@ func TestSessionSourceKeepsTheLastListingWhenClaudeFails(t *testing.T) {
 // The records tell, so enter attaches and does not respawn a starting worker.
 func TestWorkerRunsLooksAtTheRecordsNow(t *testing.T) {
 	stubLiveRecords(t, []claude.Session{worker("aaaa0001", "busy")}, true)
-	for job, want := range map[string][2]bool{"aaaa0001": {true, true}, "bbbb0001": {false, true}, "": {false, false}} {
-		if runs, known := workerRuns(job); runs != want[0] || known != want[1] {
-			t.Errorf("workerRuns(%q) = %v, %v; want %v", job, runs, known, want)
-		}
+	if !workerRuns("aaaa0001") || workerRuns("bbbb0001") || workerRuns("") {
+		t.Error("workerRuns must be true for the job with a record, and only for it")
 	}
 
 	m := openModel(t, "fresh")
@@ -131,27 +129,15 @@ func TestWorkerRunsLooksAtTheRecordsNow(t *testing.T) {
 	if !m.hasWorker(&fresh) {
 		t.Error("a session with a worker record must count as live before the list shows it")
 	}
-	// The daemon lists sessions that have no process: a bare attach opens them.
-	home := t.TempDir()
-	t.Setenv("HOME", home)
 	m.roster[fresh.SessionID] = "bbbb0001"
-	m.live[fresh.SessionID] = true
-	writeJobState(t, home, "bbbb0001", `{"state":"blocked"}`)
-	if !m.hasWorker(&fresh) {
-		t.Error("listed with no process: the open must attach as it always did, with no respawn")
-	}
-	// The list can be behind the other way too: a worker that was just stopped.
-	writeJobState(t, home, "bbbb0001", `{"state":"stopped"}`)
 	if m.hasWorker(&fresh) {
-		t.Error("stopped by now, and no process: the open must respawn, whatever the list says")
+		t.Error("neither listed nor running: the open must respawn")
 	}
-
-	stubLiveRecords(t, nil, false) // the records cannot tell (an older claude)
+	// The daemon lists sessions that have no process. A bare attach wakes
+	// them, and a respawn would restart a worker that started a moment ago.
+	m.live[fresh.SessionID] = true
 	if !m.hasWorker(&fresh) {
-		t.Error("the records cannot tell: the list decides, and a job record that lags must not lead to a respawn")
-	}
-	if m.live[fresh.SessionID] = false; m.hasWorker(&fresh) {
-		t.Error("the records cannot tell: the list decides, and it shows no worker")
+		t.Error("listed with no process: the open must attach, with no respawn")
 	}
 }
 

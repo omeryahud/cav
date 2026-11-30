@@ -209,13 +209,14 @@ type Model struct {
 	selectBy       time.Time                    // when cav stops waiting to highlight it: a late jump would surprise
 	editing        string                       // session id that R or L was started on: the prompt acts on it, not on the cursor row
 	openSessions   int                          // sessions open from this cav now (inside tmux cav keeps running)
+	cameFrom       string                       // session the user opened last, until the next key: it keeps the cursor
 	wtChange       worktreeChange               // what W or X just did, kept until a refresh shows the same
 	pendingClone   map[string]string            // jobId -> intended "copy-…" name; the clone stays hidden until it appears under it
 	pending        *claude.Session              // session awaiting delete confirmation
 	pendingKill    string                       // bulk power-save awaiting confirmation: "idle" (z) or "all" (Z)
 	pendingDir     string                       // cwd whose whole directory is awaiting bulk-remove confirmation (D)
 	pendingWT      dirNode                      // linked worktree awaiting delete confirmation (X); path "" = none
-	autoOpen       string                       // session name from `cav -o`; opened on the first refresh that resolves it
+	autoOpen       string                       // session name from `cav -o`; opened once the list has sessions and nothing is in the way
 	autoOpenBy     time.Time                    // when cav stops waiting to open it
 	initNewDir     string                       // `cav -n`: create a session here at startup ("" = off)
 	initNewName    string                       // optional name for the -n session
@@ -498,7 +499,12 @@ func gitTimer() (late func() bool) {
 // that the budget ended before every new cwd was asked about.
 func reposOf(cwds []string, full bool, late func() bool) (repoOf map[string]string, short bool) {
 	var again []string
+	seen := map[string]bool{} // several sessions share a cwd: git is asked once for it
 	for _, cwd := range cwds {
+		if seen[cwd] {
+			continue
+		}
+		seen[cwd] = true
 		switch r, known := cwdRepoCache[cwd]; {
 		case !known && late():
 			short = true
@@ -540,7 +546,9 @@ func worktreesOf(repoOf map[string]string, full bool, late func() bool) (out map
 				continue
 			}
 		}
-		if known {
+		// A new repo that gave no answer is known from now on, with no
+		// worktrees: asked again at every refresh it could keep the others out.
+		if known || ask {
 			out[r] = cached
 		}
 	}

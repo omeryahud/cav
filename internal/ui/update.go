@@ -15,7 +15,7 @@ import (
 )
 
 // tickMsg drives what must happen on time, not on a refresh: a footer note
-// expires, the preview reloads, an age in seconds counts, the `-a` wait ends.
+// expires, the preview reloads, an age counts, a highlight or an open that waits.
 type tickMsg struct{}
 
 // Update is the bubbletea message handler. It keeps a one-second tick running
@@ -32,7 +32,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m *Model) needsTick() bool {
 	return m.status != "" || m.showPreview() || m.showsSeconds() ||
-		m.attachJob != "" || m.selectJobID != "" || !m.autoOpenBy.IsZero() && m.autoOpen != ""
+		m.attachJob != "" || m.selectJobID != "" || (m.autoOpen != "" && !m.autoOpenBy.IsZero())
 }
 
 // showsSeconds reports whether a listed age still counts in seconds.
@@ -145,6 +145,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.KeyMsg:
+		m.cameFrom = "" // the user moves in the list by hand now
 		return m.handleKey(msg)
 	}
 
@@ -184,15 +185,25 @@ func (m *Model) retireClones() {
 // handleRefresh takes a refresh result into the model and starts what follows
 // from it: the next refresh, and an open, a preview load or an auto-stop round.
 func (m *Model) handleRefresh(msg refreshResult) tea.Cmd {
-	m.keepCursor(func() {
+	take := func() {
 		m.adopt(msg)
 		m.retireClones()
 		m.recompute()
-	})
+	}
+	// The session the user opened last keeps the cursor when the list is
+	// sorted again: enter must go back into it. Any other row stays a row.
+	if cur := m.current(); cur != nil && cur.SessionID == m.cameFrom {
+		m.keepCursor(take)
+	} else {
+		take()
+	}
 	m.highlightNew(time.Now())
 	next := waitRefresh(m.refreshes)
 	if cmd := m.openNew(time.Now()); cmd != nil {
 		return tea.Batch(next, cmd)
+	}
+	if m.autoOpen != "" && m.autoOpenBy.IsZero() {
+		m.autoOpenBy = time.Now().Add(m.cfg.Timeouts.Command) // the wait for `cav -o` starts with the first refresh
 	}
 	if cmd := m.openNamed(time.Now()); cmd != nil {
 		return tea.Batch(next, cmd)
@@ -207,17 +218,20 @@ func (m *Model) handleRefresh(msg refreshResult) tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
-// keepCursor runs a change that can sort the list again, and puts the cursor
-// back on the session it was on: enter must open the session that is highlighted.
+// keepCursor runs a change that can move rows, and puts the cursor back on
+// the session it was on.
 func (m *Model) keepCursor(change func()) {
 	cur := m.current()
 	if cur == nil {
 		change()
 		return
 	}
-	sid := cur.SessionID
+	sid, wasStopped := cur.SessionID, m.statusOf(*cur) == "stopped"
 	change()
-	if i := slices.IndexFunc(m.view, func(s claude.Session) bool { return s.SessionID == sid }); i >= 0 {
+	i := slices.IndexFunc(m.view, func(s claude.Session) bool { return s.SessionID == sid })
+	// A session that was stopped just now goes to the end of the list. The
+	// cursor stays on its row, as with d: the list must not jump there by itself.
+	if i >= 0 && (wasStopped || m.statusOf(m.view[i]) != "stopped") {
 		m.cursor = i
 	}
 }
@@ -348,21 +362,27 @@ func (m *Model) keepWorktreeChange() {
 // It waits while the user's keys go elsewhere, and the wait has an end.
 func (m *Model) openNamed(now time.Time) tea.Cmd {
 	name := m.autoOpen
-	if name == "" || len(m.all) == 0 {
-		return nil
-	}
-	if m.autoOpenBy.IsZero() {
-		m.autoOpenBy = now.Add(m.cfg.Timeouts.Command)
+	if name == "" || m.autoOpenBy.IsZero() {
+		return nil // no name, or no refresh yet
 	}
 	switch {
+	case now.After(m.autoOpenBy) && len(m.all) == 0:
+		m.autoOpen = ""
+		m.status = name + " was not opened: no session is listed"
+		return nil
 	case now.After(m.autoOpenBy):
 		m.autoOpen = ""
 		m.status = name + " was not opened: a prompt or another session was in the way"
 		return nil
-	case m.busyElsewhere():
+	case len(m.all) == 0 || m.busyElsewhere():
 		return nil
 	}
 	m.autoOpen = ""
+	// Opened by hand while the name waited: not a second time.
+	waitedSince := m.autoOpenBy.Add(-m.cfg.Timeouts.Command).UnixMilli()
+	if hits := m.resolveByName(name); len(hits) == 1 && m.entered.At(hits[0].SessionID) >= waitedSince {
+		return nil
+	}
 	return m.openByName(name)
 }
 
@@ -788,14 +808,19 @@ func (m *Model) openByName(name string) tea.Cmd {
 	if len(matches) == 1 {
 		target := matches[0]
 		m.stoppedView = m.isStopped(target)
-		m.recompute()
-		for i := range m.view {
-			if m.view[i].SessionID == target.SessionID {
-				m.cursor = i
-				return m.openCurrent()
-			}
+		row := func() int {
+			m.recompute()
+			return slices.IndexFunc(m.view, func(s claude.Session) bool { return s.SessionID == target.SessionID })
 		}
-		// Resolved but not visible (shouldn't happen) — fall through to the filter.
+		i := row()
+		if i < 0 && m.dirSel != "" {
+			m.dirSel = "" // it lives outside the selected directory (the one cav started in)
+			i = row()
+		}
+		if i >= 0 {
+			m.cursor = i
+			return m.openCurrent()
+		}
 	}
 	m.filter = name
 	m.stoppedView = false
@@ -826,6 +851,7 @@ func (m *Model) openCurrent() tea.Cmd {
 	}
 	m.markInUse(id, time.Now()) // auto-stop: opening counts, even if no refresh sees the attach
 	m.openSessions++
+	m.cameFrom = s.SessionID
 	// A live worker attaches directly. A stopped or sleep-dropped session has no
 	// live worker — the daemon has released the job, so `claude attach` alone
 	// errors ("job not found" / "not known to the daemon"). Respawn it first
@@ -877,20 +903,11 @@ func (m *Model) openCurrent() tea.Cmd {
 	})
 }
 
-// hasWorker reports whether s can be attached as it is, with no respawn: the
-// daemon lists it. The list can be one refresh behind, so a worker that runs
-// by now counts, and a job that was stopped by now does not.
+// hasWorker reports whether s is opened by a bare attach: the daemon lists it,
+// or a worker of it runs by now (the list can be one refresh behind). Only
+// what neither shows is respawned: a respawn restarts a worker that runs.
 func (m *Model) hasWorker(s *claude.Session) bool {
-	job := m.jobID(s)
-	runs, known := workerRuns(job)
-	if runs {
-		return true
-	}
-	// Only with no process for sure: a respawn must never hit a live worker.
-	if rec, ok := claude.ReadJob(job); known && ok && rec.State == "stopped" {
-		return false
-	}
-	return m.live[s.SessionID]
+	return m.live[s.SessionID] || workerRuns(m.jobID(s))
 }
 
 // whyNotOpen says why s cannot be opened now, "" when it can.
@@ -904,6 +921,10 @@ func (m *Model) whyNotOpen(s *claude.Session) string {
 	}
 	return ""
 }
+
+// popupFailWindow tells a popup that could not open from an attach that ran
+// and ended: tmux fails at once in the first case. Tests widen it.
+var popupFailWindow = 2 * time.Second
 
 // popupAttachCmd runs the watchdog attach inside a floating tmux popup over
 // cav (tmux display-popup -E): keys go to the popup, cav keeps rendering
@@ -933,7 +954,7 @@ func (m *Model) popupAttachCmd(jobID, title, note string, live bool) tea.Cmd {
 	args = append(args, "sh", "-c", script)
 	start := time.Now()
 	return func() tea.Msg {
-		if out, err := exec.Command("tmux", args...).CombinedOutput(); err != nil && time.Since(start) < 2*time.Second {
+		if out, err := exec.Command("tmux", args...).CombinedOutput(); err != nil && time.Since(start) < popupFailWindow {
 			// Failed to open at all (vs. the attach running and ending) — report,
 			// with the likeliest cause called out.
 			return actionMsg{leftJob: jobID, err: fmt.Errorf("tmux popup: %v: %s (popups can't nest; set attach.tmuxStyle to \"switch\" if cav runs inside one)",

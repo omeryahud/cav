@@ -14,6 +14,7 @@ import (
 
 	"github.com/omeryahud/cav/internal/claude"
 	"github.com/omeryahud/cav/internal/config"
+	"github.com/omeryahud/cav/internal/unpark"
 )
 
 func keys(s string) tea.KeyMsg { return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(s)} }
@@ -119,6 +120,56 @@ func TestOpenByNameWaitsWhileAPromptIsOpen(t *testing.T) {
 	m.Update(listing(true))
 	if m.Update(tickMsg{}); opened(m, fresh) {
 		t.Error("the open was given up: it must not come later")
+	}
+
+	// Opened by hand while the name waited: not a second time.
+	m, fresh, listing = attachModel(t)
+	m.autoOpen = "fresh"
+	m.mode = modeFilter
+	m.Update(listing(true))
+	m.cursor = 1
+	if m.Update(enterKey()); !opened(m, fresh) || m.openSessions != 1 {
+		t.Fatalf("setup: enter in the filter should open the named session, %d open", m.openSessions)
+	}
+	m.Update(steppedOut("", "job1"))
+	if m.Update(tickMsg{}); m.openSessions != 0 || m.autoOpen != "" {
+		t.Errorf("the user opened it by hand and left: %d sessions open, still to open %q; want no second open", m.openSessions, m.autoOpen)
+	}
+}
+
+// `cav -o name` from another directory: the session is outside the directory
+// cav starts with as its selection. It must open, with every directory shown.
+func TestOpenByNameFindsASessionOutsideTheSelectedDirectory(t *testing.T) {
+	m, fresh, listing := attachModel(t)
+	m.all[0].CWD, m.all[1].CWD = "/work/a", "/work/b"
+	m.launchDir, m.dirSel = "/elsewhere", "/elsewhere"
+	m.autoOpen = "fresh"
+	if err := m.entered.Mark(fresh); err != nil { // opened on an earlier day: that is no reason to skip it
+		t.Fatal(err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	if m.Update(listing(true)); m.openSessions != 1 || m.dirSel != "" {
+		t.Errorf("%d sessions open, selection %q; want the session opened and every directory shown", m.openSessions, m.dirSel)
+	}
+
+	// Before the first refresh nothing waits on the clock, whatever ticks.
+	m = openModel(t)
+	m.autoOpen = "fresh"
+	if m.Update(tickMsg{}); m.needsTick() || m.autoOpen != "fresh" || m.filter != "" {
+		t.Errorf("no refresh yet: tick wanted = %v, still to open %q, filter %q; want the name kept and nothing else", m.needsTick(), m.autoOpen, m.filter)
+	}
+	// With no session at all there is nothing to resolve: the name waits, and
+	// the wait has an end. A session made much later is not hidden by a filter.
+	empty := refreshResult{roster: claude.Roster{}, states: map[string]string{}, live: map[string]bool{}}
+	if m.Update(empty); m.autoOpen != "fresh" || m.autoOpenBy.IsZero() || m.filter != "" || !m.needsTick() {
+		t.Errorf("an empty list: still to open %q, clock started = %v, filter %q; want the name kept and its wait started", m.autoOpen, !m.autoOpenBy.IsZero(), m.filter)
+	}
+	m.autoOpenBy = time.Now().Add(-time.Second)
+	if m.Update(tickMsg{}); m.autoOpen != "" || m.filter != "" || !strings.Contains(m.status, "no session is listed") {
+		t.Errorf("after its time: still to open %q, filter %q, note %q; want the open given up with a note, and no filter", m.autoOpen, m.filter, m.status)
+	}
+	if got := m.nameOf("abcdef12-3456"); got != "abcdef12" {
+		t.Errorf("nameOf a session that is not listed = %q, want its short id", got)
 	}
 }
 
@@ -253,6 +304,9 @@ func TestRemoveDuringAStopRoundWins(t *testing.T) {
 	if m.Update(msg); marked(m) || strings.Contains(m.status, "auto-stopped") {
 		t.Errorf("the refresh came first: mark = %v, note %q; want no mark and no auto-stop note", marked(m), m.status)
 	}
+	if len(m.view) != 0 {
+		t.Error("the mark is gone: the session must leave the main pane at once, not at the next refresh")
+	}
 
 	// The round's stop fails after its mark was saved.
 	m, cmd = round(t)
@@ -260,6 +314,23 @@ func TestRemoveDuringAStopRoundWins(t *testing.T) {
 	failed.err = errors.New("claude stop: signal: killed")
 	if m.Update(failed); marked(m) {
 		t.Error("the round's stop failed: its mark must still go, the user asked for the stopped window")
+	}
+
+	// Another cav stopped the session first and saved the mark: d still wins.
+	m, _ = round(t)
+	if err := unpark.Load().Add("a-sid"); err != nil {
+		t.Fatal(err)
+	}
+	m.Update(autoStoppedMsg{target: stopTarget{sessionID: "a-sid", jobID: "aaaa0001"}, outcome: alreadyDown})
+	if marked(m) {
+		t.Error("the round found the session stopped: the mark must still go, the user asked for the stopped window")
+	}
+
+	// d with no round running notes nothing, also on a session with no job id.
+	m = autoStopModel(t, now)
+	m.roster = claude.Roster{}
+	if m.removeOne(m.all[0]); m.auto.removed {
+		t.Error("no round runs: d must not mark the next round's target as removed")
 	}
 
 	// d on another session leaves the round and its mark alone.
@@ -272,36 +343,88 @@ func TestRemoveDuringAStopRoundWins(t *testing.T) {
 	}
 }
 
-// The cursor is on a session, not on a row: a refresh that sorts the list
-// again must take the cursor along. Enter must open what was highlighted.
-func TestTheCursorStaysOnItsSessionWhenTheListIsSortedAgain(t *testing.T) {
+// The session the user opened last keeps the cursor when the list is sorted
+// again. Any other row stays a row: a list left alone must not scroll by itself.
+func TestTheCursorStaysOnTheSessionTheUserCameFrom(t *testing.T) {
 	m, fresh, listing := attachModel(t)
 	old := m.all[0].SessionID
 	m.groupMode = groupStatusDir
 	m.Update(listing(true))
-	m.cursor = 0
-	if cur := m.current(); cur == nil || cur.SessionID != old {
-		t.Fatalf("setup: the cursor should be on the old session, got %+v", cur)
+	works := func(row int) refreshResult { // that session works and moves to the top, the other is idle
+		r := listing(true)
+		r.sessions = slices.Clone(m.all)
+		r.sessions[row].Status, r.sessions[1-row].Status = "busy", "idle"
+		return r
+	}
+	on := func(row int, sid string) bool {
+		cur := m.current()
+		return m.cursor == row && cur != nil && cur.SessionID == sid
 	}
 
-	busy := listing(true)
-	busy.sessions = slices.Clone(m.all)
-	busy.sessions[1].Status = "busy" // the other session starts to work and moves up
-	m.Update(busy)
-	if cur := m.current(); cur == nil || cur.SessionID != old || m.cursor == 0 {
-		t.Fatalf("the list was sorted again: cursor at %d on %+v; want it on the session it was on", m.cursor, cur)
-	}
-	if m.Update(enterKey()); opened(m, fresh) || !opened(m, old) {
-		t.Error("enter must open the session that was highlighted, not the one that moved to its row")
+	m.cursor = 0 // only moved to
+	if m.Update(works(1)); !on(0, fresh) {
+		t.Fatalf("the other session moved to the top: cursor in row %d, want it kept in row 0", m.cursor)
 	}
 
-	// A session that left the view cannot keep the cursor: the row stays.
+	m.cursor = 1
+	if cmd := m.openCurrent(); cmd == nil || !on(1, old) {
+		t.Fatalf("setup: the session in row 1 should open, cursor in row %d", m.cursor)
+	}
 	m.Update(steppedOut("← back from aaa", "job0"))
-	gone := listing(true)
-	gone.sessions = slices.Clone(m.all[1:])
-	m.Update(gone)
-	if cur := m.current(); cur == nil || cur.SessionID != fresh {
-		t.Errorf("the highlighted session is gone: cursor on %+v, want the row that is left", cur)
+	if m.Update(works(0)); !on(0, old) {
+		t.Fatalf("the session the user came from moved to the top: cursor in row %d, want it there too", m.cursor)
+	}
+	if m.Update(enterKey()); m.openSessions != 1 || opened(m, fresh) {
+		t.Error("enter must go back into the session the user came from, not into the one that took its row")
+	}
+
+	// A key ends it: the user moves in the list by hand now.
+	m.Update(steppedOut("← back from aaa", "job0"))
+	m.Update(keys("j"))
+	m.Update(keys("k"))
+	if m.Update(works(1)); !on(0, fresh) {
+		t.Errorf("after a key the cursor is on a row again: cursor in row %d, want it kept in row 0", m.cursor)
+	}
+}
+
+// A session stopped in place goes to the end of the list, one removed leaves
+// it. The cursor stays on its row both times: the list must not jump by itself.
+func TestTheCursorKeepsItsRowWhenItsSessionIsStoppedOrGone(t *testing.T) {
+	m := openModel(t, "aaa", "bbb", "ccc")
+	m.groupMode = groupStatusDir
+	all := slices.Clone(m.all)
+	a, b, c := all[0].SessionID, all[1].SessionID, all[2].SessionID
+	refresh := func(stateOfB string, sessions ...claude.Session) refreshResult {
+		live := map[string]bool{}
+		for _, s := range sessions {
+			live[s.SessionID] = true
+		}
+		return refreshResult{sessions: sessions, roster: claude.Roster{}, live: live,
+			states: map[string]string{a: "idle", b: stateOfB, c: "idle"}}
+	}
+	on := func(row int, sid string) bool {
+		cur := m.current()
+		return m.cursor == row && cur != nil && cur.SessionID == sid
+	}
+	m.Update(refresh("idle", all...))
+	if m.cursor, m.cameFrom = 1, b; !on(1, b) { // the user came out of bbb
+		t.Fatalf("setup: the cursor should be on bbb in row 1, got row %d", m.cursor)
+	}
+
+	if err := m.unparked.Add(b); err != nil { // stopped in place, as x, z and auto-stop do
+		t.Fatal(err)
+	}
+	if m.Update(refresh("stopped", all...)); !on(1, c) {
+		t.Fatalf("bbb was stopped in place: cursor in row %d, want it kept in row 1, now on ccc", m.cursor)
+	}
+	m.cameFrom = c
+	if m.Update(refresh("stopped", all[0], all[1])); !on(1, b) {
+		t.Fatalf("ccc left the list: cursor in row %d, want it kept in row 1, now on bbb", m.cursor)
+	}
+	// A cursor that is on a stopped session follows it like any other.
+	m.cameFrom = b
+	if m.Update(refresh("stopped", all...)); !on(2, b) {
+		t.Errorf("ccc is back above bbb: cursor in row %d, want it with bbb in row 2", m.cursor)
 	}
 }
 
@@ -309,12 +432,22 @@ func TestTheCursorStaysOnItsSessionWhenTheListIsSortedAgain(t *testing.T) {
 func TestAPopupThatFailsToOpenIsNotAnOpenSession(t *testing.T) {
 	m, _, listing := attachModel(t)
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "tmux"), []byte("#!/bin/sh\necho no popup here >&2\nexit 1\n"), 0o755); err != nil {
+	log := filepath.Join(dir, "tmux.log")
+	script := "#!/bin/sh\necho \"$@\" >> " + log + "\necho no popup here >&2\nexit 1\n"
+	if err := os.WriteFile(filepath.Join(dir, "tmux"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
+	}
+	respawns := func() bool {
+		b, _ := os.ReadFile(log)
+		os.Remove(log)
+		return strings.Contains(string(b), "respawn")
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("TMUX", "/tmp/fake,1,0")
 	m.cfg.Attach.TmuxScratch, m.cfg.Attach.TmuxStyle = true, "popup"
+	orig := popupFailWindow
+	popupFailWindow = time.Minute // a script can take long to start on a loaded machine
+	t.Cleanup(func() { popupFailWindow = orig })
 	m.Update(listing(true))
 	m.cursor = 0
 
@@ -328,6 +461,20 @@ func TestAPopupThatFailsToOpenIsNotAnOpenSession(t *testing.T) {
 	}
 	if m.Update(msg); m.openSessions != 0 || m.err == nil {
 		t.Errorf("after the failure: %d sessions open, error %v; want none open and the error shown", m.openSessions, m.err)
+	}
+	if respawns() {
+		t.Error("the daemon lists the session: the open must attach, with no respawn")
+	}
+
+	// The open asks hasWorker. Not listed and no worker: this one respawns first.
+	m.live = map[string]bool{}
+	if m.Update(m.openCurrent()()); !respawns() {
+		t.Error("the daemon does not list the session and no worker runs: the open must respawn it")
+	}
+	// Not listed yet, but its worker runs: a respawn would restart it.
+	stubLiveRecords(t, []claude.Session{{JobID: "job0"}}, true)
+	if m.Update(m.openCurrent()()); respawns() {
+		t.Error("a worker runs: the open must attach, with no respawn")
 	}
 }
 
@@ -349,7 +496,8 @@ func emptyScanState(t *testing.T) {
 // never asked about, and the caller gets its own copy of the lists.
 func TestScanWorktreesAsksGitOnlyWhenItMust(t *testing.T) {
 	emptyScanState(t)
-	mainRootFn = func(cwd string) string { return strings.TrimSuffix(cwd, "/none") }
+	roots := 0
+	mainRootFn = func(cwd string) string { roots++; return strings.TrimSuffix(cwd, "/none") }
 	var asked []string
 	lists := map[string]int{"/repo": 2}
 	worktreesFn = func(repo string) ([]claude.Worktree, bool) {
@@ -357,13 +505,16 @@ func TestScanWorktreesAsksGitOnlyWhenItMust(t *testing.T) {
 		return make([]claude.Worktree, lists[repo]), true
 	}
 	scan := func() map[string][]claude.Worktree {
-		_, wt := scanWorktrees([]string{"/repo", "/none"})
+		_, wt := scanWorktrees([]string{"/repo", "/none", "/none", "/none"}) // three sessions share a directory
 		return wt
 	}
 
 	first := scan()
 	if _, listed := first[""]; listed || len(asked) != 1 || asked[0] != "/repo" {
 		t.Fatalf("git was asked about %q, lists = %v; want only the repo: a directory in no repo has no worktrees", asked, first)
+	}
+	if roots != 2 {
+		t.Errorf("git was asked for %d repo roots, want 2: once per directory, not once per session", roots)
 	}
 	first["/repo"] = nil // the model changes its copy on W and X
 	lists["/repo"] = 3   // a worktree made outside cav
@@ -373,6 +524,9 @@ func TestScanWorktreesAsksGitOnlyWhenItMust(t *testing.T) {
 	rescanWorktrees.Store(true)
 	if wt := scan(); len(wt["/repo"]) != 3 {
 		t.Errorf("a full scan: %d worktrees, want the 3 git lists now", len(wt["/repo"]))
+	}
+	if roots != 3 {
+		t.Errorf("after a full scan git was asked for %d repo roots, want 3: the directory in no repo once more", roots)
 	}
 }
 
@@ -433,6 +587,37 @@ func TestScanWorktreesKeepsWhatItKnowsWhenGitGivesNoAnswer(t *testing.T) {
 	_, wt := scanWorktrees([]string{"/a", "/b"})
 	if asked != 1 || wtScanShort || len(wt["/a"]) != 1 || len(wt["/b"]) != 1 {
 		t.Errorf("two known repos, git hangs: asked %d times, short = %v, lists %v; want once, no short scan, and the lists cav knew", asked, wtScanShort, wt)
+	}
+}
+
+// A new repo whose worktree list never comes must not be asked at every
+// refresh: it would keep later repos out, and the loop would never rest.
+func TestARepoWhoseListNeverComesIsAskedOnlyByAFullScan(t *testing.T) {
+	emptyScanState(t)
+	gitBudget = 200 * time.Millisecond
+	mainRootFn = func(cwd string) string { return cwd }
+	asked := map[string]int{}
+	worktreesFn = func(repo string) ([]claude.Worktree, bool) {
+		if asked[repo]++; repo == "/a-dead" {
+			time.Sleep(2 * gitBudget)
+			return nil, false
+		}
+		return make([]claude.Worktree, 1), true
+	}
+	scan := func() int {
+		_, wt := scanWorktrees([]string{"/a-dead", "/b-new"})
+		return len(wt["/b-new"])
+	}
+	if got := scan(); got != 0 || !wtScanShort {
+		t.Fatalf("setup: the dead repo is asked first: %d worktrees of the other, short = %v; want a short scan", got, wtScanShort)
+	}
+	if got := scan(); got != 1 || wtScanShort || asked["/a-dead"] != 1 {
+		t.Errorf("the next scan: %d worktrees of the new repo, short = %v, the dead repo asked %d times; want 1, a whole scan, and no second question",
+			got, wtScanShort, asked["/a-dead"])
+	}
+	rescanWorktrees.Store(true)
+	if scan(); asked["/a-dead"] != 2 {
+		t.Errorf("a full scan must ask the dead repo again, asked %d times", asked["/a-dead"])
 	}
 }
 

@@ -53,12 +53,13 @@ func MainRoot(cwd string) string {
 }
 
 // Worktrees lists every worktree of the repo at repoRoot (the main checkout
-// plus each linked worktree), each with its branch. ok is false when git failed.
+// plus each linked worktree), each with its branch. ok is false when git gave
+// no answer. A repo whose directory is gone has none, and that is an answer.
 func Worktrees(repoRoot string) (wts []Worktree, ok bool) {
 	out, err := execGit(repoRoot, "worktree", "list", "--porcelain")
 	if err != nil {
 		_, gone := os.Stat(repoRoot)
-		return nil, errors.Is(gone, fs.ErrNotExist) // a repo that is gone has none: that is an answer
+		return nil, errors.Is(gone, fs.ErrNotExist)
 	}
 	var cur Worktree
 	flush := func() {

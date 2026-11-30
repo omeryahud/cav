@@ -222,7 +222,7 @@ func (m *Model) headerLines() []string {
 	case modeRename:
 		second = hintStyle.Render("rename: ") + m.input.View()
 	case modeLabel:
-		second = hintStyle.Render("labels for "+m.nameOf(m.editing)+": ") + m.input.View()
+		second = hintStyle.Render("labels for "+truncate(m.nameOf(m.editing), 30)+": ") + m.input.View()
 	case modeNew:
 		second = hintStyle.Render("new in "+homeShorten(m.newCWD)+": ") + m.input.View()
 	case modeNewProject:
