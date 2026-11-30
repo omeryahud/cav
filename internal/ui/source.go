@@ -10,8 +10,8 @@ import (
 	"github.com/omeryahud/cav/internal/config"
 )
 
-// listTimeout bounds one `claude agents --json`. The call has it to itself:
-// reading the records first can take seconds when ps is slow.
+// listTimeout bounds one `claude agents --json`. It starts when the call
+// starts: reading the records first can take seconds when ps is slow.
 const listTimeout = 8 * time.Second
 
 // Tests stub the readers of claude's process records.
@@ -53,6 +53,16 @@ func (src *sessionSource) list() (sessions []claude.Session, fromRecords bool, e
 		src.listedAt, src.workers, src.force = time.Now(), key, false
 	}
 	return mergeListing(workers, src.listing), true, nil
+}
+
+// workerRuns reports whether the job has a worker process right now, by a
+// fresh look at the process records: the list can be one refresh behind.
+func workerRuns(jobID string) bool {
+	if jobID == "" {
+		return false
+	}
+	_, ok := liveRecord(jobID)
+	return ok
 }
 
 // workerKey names a worker set, to tell when a worker started or ended.

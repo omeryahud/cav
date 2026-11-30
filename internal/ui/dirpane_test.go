@@ -336,9 +336,9 @@ func TestWorktreeBaseFromWorktreeNode(t *testing.T) {
 	dp := "/r/cav/.claude/worktrees/dp"
 	m := treeModel(t, repo, []claude.Worktree{{Path: repo, Branch: "master"}, {Path: dp, Branch: "dp"}}, dp)
 	n, _ := nodeAt(m.buildDirTree(), dp)
-	gotRepo, base, ok := m.worktreeBase(n)
-	if !ok || gotRepo != repo || base != "dp" {
-		t.Errorf("worktreeBase(dp) = %q %q %v, want %q dp true", gotRepo, base, ok, repo)
+	gotRepo, base, why := m.worktreeBase(n)
+	if why != "" || gotRepo != repo || base != "dp" {
+		t.Errorf("worktreeBase(dp) = %q %q, refused with %q; want %q dp", gotRepo, base, why, repo)
 	}
 }
 

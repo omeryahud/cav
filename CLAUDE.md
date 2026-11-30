@@ -45,8 +45,10 @@ after.
     `JobRecord`/`ScanJobs`.
   - `sessions.go`: `LiveSessions`/`LiveSession`, the live workers read from
     claude's process records with no CLI call.
-  - `watch.go`: `Watcher`, file events (fsnotify) on the process records,
-    which claude writes in place, and a one-second `stat` check of the rest.
+  - `watch.go`: `Watcher`, a one-second `stat` check of every file cav reads,
+    and file events (fsnotify) on the process records to make those faster.
+  - `tools.go`: `runTool`, the one way cav runs `ps`, `pgrep` and git queries
+    (a time limit, and "no answer" kept apart from "nothing"), and `OtherCavs`.
   - `attached.go`: `AttachTargets`, the process scan auto-stop uses.
   - `git.go` — git worktree access for the directory tree (`RepoRoot`,
     `Worktrees`, `DefaultBranch`, `AddWorktree`, `RemoveWorktree`).
@@ -124,9 +126,18 @@ bulk of the work. Don't "simplify" back to a single source.
    `recheckProcess` (1 min), because a pid can go to another process. Both
    answers are remembered, "not the same process" too. When one worker needs
    a new check, all are checked in that run, so `ps` runs once a minute, not
-   once per worker. `ps`, `pgrep` and the git queries each have a time limit
-   (`toolTimeout`, 5s): the refresh loop waits for them, so one that hangs
-   must be cut off, and it then counts as "cannot tell". `claude agents` has
+   once per worker. `ps`, `pgrep` and the git queries all run through
+   `runTool` with one time limit (`toolTimeout`, 5s): the refresh loop waits
+   for them, so one that hangs is cut off, also when it is a wrapper whose
+   child keeps the output open (`WaitDelay`). **No answer is never read as
+   "nothing there"**: a `ps` that fails in any way gives no start times, a
+   `pgrep` that fails is an error (only exit 1 means "none"), a git that is
+   cut off keeps the worktrees cav knew (see **Worktree discovery**), and the
+   count of other cavs keeps its last value. A program that **ends well** while
+   a child of it keeps the output open gave its whole answer (`ended`): that
+   holds for the tools and for every claude call with a time limit
+   (`claudeCmd`: agents, stop, logs, `--bg`), so a daemon that a claude call
+   starts cannot hold a stop round or a create for ever. `claude agents` has
    its own limit (`listTimeout`, 8s), which starts after the records are read,
    so a slow `ps` does not take time from it. The same `ps` is asked about **cav
    itself**: when cav is missing from the answer, `ps` failed and cav cannot
@@ -165,15 +176,17 @@ process. It has two parts:
   write is the one thing fsnotify follows well. It holds one open file per
   entry of that directory (8 here). It only makes things faster: the stat
   check below sees every change of a record too.
-- **A `stat` every second** (`statEvery`, `Watcher.filesChanged`) for all the
-  rest: the job records `jobs/<id>/state.json` of the sessions that had a
-  worker while this cav runs, `daemon/roster.json`, cav's own `unparked.json`
-  (each replaced by a rename), and the directories `jobs/` and
-  `daemon/attach-journal/` (a job or an attach comes or goes). A stamp is the
-  inode, size and modification time; a directory's stamp moves when an entry
-  comes, goes or is replaced. The process records are checked this way too
-  (`recordsChanged`): each record by its stamp, and their names when the
-  directory's stamp moved. fsnotify can lose a record: its end, when it lived
+- **A `stat` every second** (`statEvery`, `Watcher.filesChanged`) for
+  everything: the job records `jobs/<id>/state.json` of the sessions that had
+  a worker while this cav runs, `daemon/roster.json`, cav's own
+  `unparked.json` (each replaced by a rename), the directories `jobs/` and
+  `daemon/attach-journal/` (a job or an attach comes or goes), and the process
+  records (`recordsChanged`): each record by its stamp, and their names when
+  the directory's stamp moved. A stamp is the inode, size and modification
+  time; a directory's stamp moves when an entry comes, goes or is replaced.
+  When the records directory cannot be read once, the check keeps the names
+  it knew and still looks at each of them.
+  fsnotify can lose a record: its end, when it lived
   too short to be opened, and all later changes under that file name, which
   a new claude with the same pid uses again (reproduced: a status change
   showed "idle" 15s later). When fsnotify does report a record, `sawRecords`
@@ -230,8 +243,9 @@ this machine: one `claude` start in 80s, where the polling build started one
 per refresh. A one-second UI tick (`tickMsg`, `needsTick`) does what a refresh
 used to do on time. It runs only while a footer note shows (it expires the
 note), the preview is open (it reloads it), a listed age still counts in
-seconds (it redraws), or `cav -n -a` waits for its worker (it opens the
-session, or ends the wait). The preview of a live session starts `claude logs`, so
+seconds (it redraws), `cav -n -a` waits for its worker (it opens the
+session, or ends the wait), or a new session waits to be highlighted (see the
+create flows). The preview of a live session starts `claude logs`, so
 `reloadPreview` never starts a load while one runs (`prevReq`, cleared when the
 load returns), and once the user is away (`list.idleAfterMs`) it reloads every
 `list.idleRefreshMs`, not every `preview.refreshMs`.
@@ -248,7 +262,8 @@ spin. The loop tries to start the watcher again on every refresh, so it turns
 to file events as soon as the records appear. A single refresh that cannot
 read the records (`ok = false`) also polls, but its nap still ends on a file
 event and on `r`. The header always
-shows "N other cavs running" (`countOtherCavs`, a per-refresh `pgrep -x cav`).
+shows "N other cavs running" (`countOtherCavs`, a per-refresh `pgrep -x cav`
+through `claude.OtherCavs`; when pgrep gives no answer the last count stands).
 The merge:
 1. List live sessions; build `sessionId → jobId`. Newer claude gives the job id
    in the listing itself (`id`, `Session.JobID`): that wins. Without it, use
@@ -351,6 +366,12 @@ visible at a glance.
   whole run when git is briefly unavailable right after a laptop restart.
   `git worktree list` per repo is throttled to at
   most every 15s (repos new since the last scan are filled in immediately).
+  **A git that gives no answer changes nothing on the screen**: `Worktrees`
+  reports it apart from "no worktrees" and `scanWorktrees` keeps the cached
+  list (before, one slow git made the worktrees vanish and the selection fall
+  back to `all`). The git part of one refresh has a budget (`gitBudget`, 5s):
+  past it the refresh asks no more and shows what it knows, so a git that
+  hangs costs one wait per refresh, not one per directory.
   All git access is in `internal/claude/git.go` (`RepoRoot`, `MainRoot`,
   `Worktrees`, `DefaultBranch`, `BranchAt`, `AddWorktree`, `RemoveWorktree`);
   `execGit` is a package var the tests stub, with a real-git integration test
@@ -361,7 +382,13 @@ visible at a glance.
   own branch**, anything else on the repo's **default branch**
   (`worktreeBase` + `DefaultBranch`). The new worktree is surfaced immediately
   and selected; press `.` to start a session in it. `W` off a non-git node
-  reports and does nothing.
+  reports and does nothing, and so does `W` when git cannot tell the default
+  branch in time (a guess could base the worktree on the wrong branch).
+  git changes no file cav watches, so `W` and `X` ask for a refresh
+  (`changeWorktree`, `activity.refreshAgain`, a full worktree scan) and keep
+  what they did (`wtChange`) until a refresh shows the same: a refresh that
+  started before the key would else drop the new worktree and its selection,
+  and `.` would start the session in the wrong directory.
 - **Delete worktree** (`X`): removes the selected **linked** worktree
   (`git worktree remove`, no `--force`, so git refuses a dirty one; the branch
   is kept). Refused on the main checkout, and refused only while **active**
@@ -453,7 +480,11 @@ visible at a glance.
     the header shows `↑`/`↑↓`/`↓` for which way more content exists, and the offset
     resets to the bottom whenever the selected session changes.
 - **Open / resume** (`↵` or `→`) branches on whether the session has a **live
-  worker** (the `live` set from `doRefresh`):
+  worker** (`hasWorker`: the `live` set from `doRefresh`, or a worker record
+  read at that moment, because the list can be one refresh behind for a
+  session that was just made, and a respawn would hit a worker that is
+  starting). It refuses with a note while an auto-stop round is stopping that
+  very session (`whyNotOpen`): the attach would be cut off under the user.
   - **Inside tmux** (`$TMUX` set, `attach.tmuxScratch` on — the default), the
     attach opens in a **floating popup over cav** (`tmux display-popup -E`,
     titled with the session name, sized by `attach.popupWidth/Height`, env via
@@ -676,6 +707,10 @@ visible at a glance.
     zero, and the row shows why (`autoStopHint`: `N tasks` or `1 task` after
     the age, only with auto-stop on). The name column gives up width for the hint
     (`hintWidth`), and a row too narrow for the whole hint leaves it out.
+  While a round runs, the user cannot open its target from this cav
+  (`m.auto.target`, see **Open / resume**), and `d` on it wins: the round's
+  keep-here mark is taken away again in `autoStopDone`, so the session ends in
+  the stopped window as the user asked.
   A round is started once per job: `stopping` blocks a repeat for
   `autoStopRetry` (1 min). Right before the stop `autoStopCmd` checks the
   target again (`recheck`): the job record must be unchanged since the
@@ -721,6 +756,15 @@ visible at a glance.
   under the typed name** (`pendingClone` jobId to wanted-name, checked by
   `hiddenPendingClone` in `recompute`, retired in the refresh handler once the
   name matches so a later `R`-rename can't re-hide it), then highlights it.
+- **Prompts and the cursor.** A refresh can move another session under the
+  cursor while a prompt is open. So `R` and `L` act on the session they were
+  started on (`m.editing`), like `d`, `x`, `F` and `C` (`m.pending`). The
+  highlight of a new session (`highlightNew`) waits while any prompt is open
+  and is given up after `timeouts.commandMs`: enter in the filter opens the
+  row under the cursor, and a jump minutes later could land just before a
+  `d`. The opens that cav starts by itself (`cav -n -a`, `cav -o`) wait while
+  the user's keys go elsewhere (`busyElsewhere`: a prompt, or a session that
+  is open from this cav, since inside tmux cav keeps running).
 - **Labels** (`L`): free-form, space-separated tags per session, kept cav-locally
   (`internal/labels`, `~/.config/cav/labels.json`; empty input clears). They render
   at the end of the row as `#tag1 #tag2` (`labelSuffix`) and are part of the `/`
@@ -757,7 +801,8 @@ visible at a glance.
 - **CLI:** `cav` (everything) · `cav <term>` (pre-filtered) · `cav -o <name>`
   (`--open`: resolve `<name>` against display names — renames included,
   case-insensitive; exact match, else unique prefix, else unique substring
-  (`resolveByName`) — and **open that session** on the first refresh, exactly
+  (`resolveByName`), and **open that session** on the first refresh (the
+  next one when a prompt is open by then), exactly
   like pressing `↵` on it: respawn if stopped, watchdog, title, and stepping
   out lands back in cav with it highlighted. No or many matches → the list
   opens with the filter pre-set to `<name>` and a status note, so you're one
@@ -775,10 +820,12 @@ visible at a glance.
   note, and when the user opens the session by hand. The one-second tick
   runs while `-a` waits and ends the wait on time; a worker that shows later
   is not opened. The note gives the reason (`notOpenedNote`): the session
-  did not start, started too late, or runs but is hidden by a filter or the
-  directory selection. It also tells when cav could not read the job id that
-  `claude --bg` printed. While a prompt is open (a confirm, a rename) the
-  open waits, so the keys meant for the prompt cannot go to the session.
+  did not show up, did not start, started too late, runs but is hidden by a
+  filter or the directory selection, or a prompt or another session was open
+  the whole time. It names the enter key only when the cursor is on the
+  session, and tells when cav could not read the job id that `claude --bg`
+  printed. While the user's keys go elsewhere (`busyElsewhere`) the open
+  waits, so they cannot go to the new session.
   Stepping out
   lands back in cav with it highlighted. `-a` anywhere among the args; `-a`
   without `-n` exits 2. No initial-prompt flag — the session starts idle.)

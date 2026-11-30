@@ -471,15 +471,18 @@ func (m *Model) dirPaneLines(h, width int) []string {
 
 // worktreeBase returns the repo root and base branch for creating a worktree
 // from the selected node: a worktree node bases on its own branch, anything
-// else bases on the repo's default branch. ok is false when the node is not in
-// a git repo.
-func (m *Model) worktreeBase(n dirNode) (repo, base string, ok bool) {
+// else on the repo's default branch. why says what is wrong when there is none.
+func (m *Model) worktreeBase(n dirNode) (repo, base, why string) {
 	repo = n.repo
 	if repo == "" {
-		return "", "", false
+		return "", "", n.label + " is not in a git repo"
 	}
 	if n.kind == nodeWorktree && n.linked && n.branch != "" {
-		return repo, n.branch, true // a linked worktree bases on its own branch
+		return repo, n.branch, "" // a linked worktree bases on its own branch
 	}
-	return repo, claude.DefaultBranch(repo), true // repo root / subdir → default branch
+	base, ok := defaultBranchFn(repo) // repo root / subdir → default branch
+	if !ok {
+		return "", "", "git did not answer, so the base branch is not known: try again"
+	}
+	return repo, base, ""
 }

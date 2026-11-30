@@ -28,8 +28,8 @@ func TestScanWorktreesRetriesEmptyAfterTransientGitFailure(t *testing.T) {
 		}
 		return ""
 	}
-	worktreesFn = func(repo string) []claude.Worktree {
-		return []claude.Worktree{{Path: repo, Branch: "main"}}
+	worktreesFn = func(repo string) ([]claude.Worktree, bool) {
+		return []claude.Worktree{{Path: repo, Branch: "main"}}, true
 	}
 
 	cwd := "/repo/.claude/worktrees/feat"

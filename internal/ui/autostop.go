@@ -39,6 +39,7 @@ type autoStopState struct {
 	lastInUse map[string]time.Time      // job id -> when it was last in use
 	stopping  map[string]time.Time      // job id -> when a stop round started for it
 	busy      bool                      // a stop round is running; the next waits for it
+	target    string                    // the job that round stops: the user cannot open it meanwhile
 	lastWatch time.Time                 // when the previous refresh was taken
 	floor     time.Time                 // start of cav's unbroken watch: idle time before it does not count
 }
@@ -251,7 +252,7 @@ func (m *Model) autoStopIdle(at, done, now time.Time) tea.Cmd {
 		return nil
 	}
 	a.stopping[targets[0].jobID] = now
-	a.busy = true
+	a.busy, a.target = true, targets[0].jobID
 	return autoStopCmd(targets[0])
 }
 
@@ -279,13 +280,19 @@ func stopInPlace(t stopTarget) error {
 
 // autoStopDone handles the end of a round.
 func (m *Model) autoStopDone(msg autoStoppedMsg, now time.Time) {
-	m.auto.busy = false
+	m.auto.busy, m.auto.target = false, ""
 	t := msg.target
 	switch {
 	case msg.outcome == inUse:
 		m.markInUse(t.jobID, now) // only this check saw the use: no refresh will
 	case msg.outcome == stillIdle && msg.err != nil:
 		m.status = "auto-stop failed: " + msg.err.Error()
+	case msg.outcome == stillIdle && m.justStopped[t.sessionID]:
+		// The user removed it with d during the round: it goes to the stopped
+		// window, so the round's keep-here mark must not stay.
+		if err := m.unparked.Remove(t.sessionID); err != nil {
+			m.err = err
+		}
 	case msg.outcome == stillIdle:
 		m.unparked.Reload() // the round saved the mark through its own store
 		m.status = "auto-stopped " + m.displayName(claude.Session{SessionID: t.sessionID, Name: t.name})

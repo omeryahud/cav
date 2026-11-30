@@ -1,11 +1,9 @@
 package claude
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"regexp"
 	"slices"
 	"strconv"
@@ -22,10 +20,6 @@ var ErrAgentsView = errors.New("a claude agents view is open")
 // claude shows the agents view inside itself.
 var errNoProcessCheck = errors.New("ps gave no answer")
 
-// toolTimeout bounds one run of ps, pgrep or a git query: one that hangs
-// must not hang the refresh loop. Tests shorten it.
-var toolTimeout = 5 * time.Second
-
 // agentsViewSettle is how long a new `claude agents` process must last to
 // count as a view: ← in an attach passes through one until cav's watchdog ends it.
 var agentsViewSettle = 500 * time.Millisecond
@@ -37,12 +31,9 @@ const procSep = "\x1e"
 // attachProcs lists this user's processes that have an `attach` or `agents`
 // argument, as "pid args" entries joined by procSep. Tests stub it.
 var attachProcs = func() ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), toolTimeout)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, "pgrep", "-fl", "-U", strconv.Itoa(os.Getuid()), "-d", procSep, " (attach |agents)").Output()
-	var exit *exec.ExitError
-	if errors.As(err, &exit) && exit.ExitCode() == 1 {
-		return nil, nil // pgrep exits 1 when nothing matches
+	out, err := runTool("", nil, "pgrep", "-fl", "-U", strconv.Itoa(os.Getuid()), "-d", procSep, " (attach |agents)")
+	if nothingMatched(err) {
+		return nil, nil
 	}
 	return out, err
 }
@@ -202,13 +193,9 @@ var procStarts = func(pids []int) map[int]string {
 	for i, pid := range pids {
 		list[i] = strconv.Itoa(pid)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), toolTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "ps", "-o", "pid=,lstart=", "-p", strings.Join(list, ","))
-	cmd.Env = append(os.Environ(), "TZ=UTC", "LC_ALL=C")
-	out, _ := cmd.Output()
-	if ctx.Err() != nil {
-		return nil // a ps that was cut off gave no answer, not half of one
+	out, err := runTool("", []string{"TZ=UTC", "LC_ALL=C"}, "ps", "-o", "pid=,lstart=", "-p", strings.Join(list, ","))
+	if err != nil {
+		return nil // no answer, not half of one: a ps that lists a pid ends well
 	}
 	return parseProcStarts(string(out))
 }

@@ -349,6 +349,16 @@ func TestWatcherSeesARecordChangeWithoutAnEvent(t *testing.T) {
 		t.Fatal("setup: the new record must give a token")
 	}
 
+	// A record that appears with no event: fsnotify has no watch on a
+	// directory that was just made again, or lost an event.
+	late := filepath.Join(f.root, "sessions", "456.json")
+	write(t, late, "{}")
+	if !f.check() || f.check() {
+		t.Error("a record that appears with no event must count as a change, once")
+	}
+	remove(t, late)
+	f.check()
+
 	write(t, record, `{"status":"idle","turn":2}`) // in place, and fsnotify says nothing
 	if !f.check() || f.check() {
 		t.Error("a record written in place with no event must count as a change, once")
@@ -390,6 +400,34 @@ func TestWatcherChecksWhatIsMadeLater(t *testing.T) {
 		if !w.filesChanged() {
 			t.Errorf("%s was made after the start: a new entry in it must count as a change", name)
 		}
+	}
+}
+
+// One failed read of the records directory (no free file, a mode change)
+// must not end the look at the records: the next check reads it again.
+func TestWatcherKeepsCheckingAfterAFailedRead(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a directory of any mode")
+	}
+	root := t.TempDir()
+	claudeDir(t, root)
+	sessions := filepath.Join(root, "sessions")
+	record := filepath.Join(sessions, "123.json")
+	write(t, record, `{"status":"busy"}`)
+	w := newWatcher(root, nil)
+
+	write(t, filepath.Join(sessions, "456.json"), "{}") // the stamp moves, so the names are read
+	os.Chmod(sessions, 0o300)                           // and that read fails
+	t.Cleanup(func() { os.Chmod(sessions, 0o755) })
+	w.filesChanged()
+	os.Chmod(sessions, 0o755)
+	if !w.filesChanged() {
+		t.Error("the record that came during the failed read must show at the next check")
+	}
+
+	write(t, record, `{"status":"idle","turn":2}`)
+	if !w.filesChanged() {
+		t.Error("a record written in place after a failed read must still count")
 	}
 }
 
@@ -503,12 +541,8 @@ func TestWatcherRepairsTheRecordsWatch(t *testing.T) {
 	if !slices.Contains(w.fs.WatchList(), sessions) {
 		t.Fatal("process records made again must be watched after a repair")
 	}
-	record := filepath.Join(sessions, "9.json")
-	write(t, record, "{}")
-	settle(w)
-	write(t, record, `{"status":"idle"}`) // in place: only fsnotify sees this
-	if !changed(w) {
-		t.Error("a record written in place in the new directory must count as a change")
+	if !w.Watching() {
+		t.Error("Watching must tell that fsnotify has the records again")
 	}
 }
 

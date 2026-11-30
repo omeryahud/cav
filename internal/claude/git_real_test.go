@@ -29,7 +29,7 @@ func TestWorktreeLifecycleReal(t *testing.T) {
 	if root, ok := RepoRoot(filepath.Join(dir)); !ok || root != dir {
 		t.Fatalf("RepoRoot = %q %v, want %q", root, ok, dir)
 	}
-	if b := DefaultBranch(dir); b != "main" {
+	if b, ok := DefaultBranch(dir); !ok || b != "main" {
 		t.Errorf("DefaultBranch = %q, want main", b)
 	}
 
@@ -37,7 +37,7 @@ func TestWorktreeLifecycleReal(t *testing.T) {
 	if err := AddWorktree(dir, wtPath, "feat", "main"); err != nil {
 		t.Fatalf("AddWorktree: %v", err)
 	}
-	wts := Worktrees(dir)
+	wts, _ := Worktrees(dir)
 	if len(wts) != 2 {
 		t.Fatalf("after add, worktrees = %+v", wts)
 	}
@@ -70,7 +70,7 @@ func TestWorktreeLifecycleReal(t *testing.T) {
 	if err := RemoveWorktree(dir, wtPath); err != nil {
 		t.Fatalf("RemoveWorktree: %v", err)
 	}
-	if wts := Worktrees(dir); len(wts) != 1 {
+	if wts, _ := Worktrees(dir); len(wts) != 1 {
 		t.Errorf("after remove, worktrees = %+v", wts)
 	}
 }

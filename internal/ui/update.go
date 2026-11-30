@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -30,7 +31,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) needsTick() bool {
-	return m.status != "" || m.showPreview() || m.showsSeconds() || m.attachJob != ""
+	return m.status != "" || m.showPreview() || m.showsSeconds() || m.attachJob != "" || m.selectJobID != ""
 }
 
 // showsSeconds reports whether a listed age still counts in seconds.
@@ -48,6 +49,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tickMsg:
 		m.ticking = false
 		m.expireStatus()
+		m.highlightNew(time.Now())
 		return m, tea.Batch(m.reloadPreview(), m.openNew(time.Now()))
 
 	case tea.WindowSizeMsg:
@@ -89,10 +91,11 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.status, m.err = msg.note, nil
 		}
 		if msg.selectJob != "" {
-			m.selectJobID = msg.selectJob
+			m.selectJobID, m.selectBy = msg.selectJob, time.Now().Add(m.cfg.Timeouts.Command)
 		}
 		if msg.leftJob != "" {
 			m.markInUse(msg.leftJob, time.Now())
+			m.openSessions = max(m.openSessions-1, 0)
 		}
 		return m, nil // what the action changed on disk starts the next refresh
 
@@ -103,16 +106,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case worktreeRemovedMsg:
-		if wts := m.worktrees[msg.repo]; wts != nil {
-			kept := wts[:0]
-			for _, wt := range wts {
-				if wt.Path != msg.path {
-					kept = append(kept, wt)
-				}
-			}
-			m.worktrees[msg.repo] = kept
-		}
-		wtScanAt = time.Time{}
+		m.changeWorktree(worktreeChange{repo: msg.repo, path: msg.path})
 		if m.dirSel == msg.path {
 			m.dirSel = ""
 		}
@@ -121,13 +115,8 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case worktreeAddedMsg:
-		// Surface the new worktree immediately (append to the cache and force a
-		// full rescan next refresh) and select it so `.` starts a session there.
-		if m.worktrees == nil {
-			m.worktrees = map[string][]claude.Worktree{}
-		}
-		m.worktrees[msg.repo] = append(m.worktrees[msg.repo], claude.Worktree{Path: msg.path, Branch: msg.branch})
-		wtScanAt = time.Time{}
+		// Show the new worktree at once and select it, so `.` starts a session there.
+		m.changeWorktree(worktreeChange{repo: msg.repo, path: msg.path, branch: msg.branch, added: true})
 		m.dirSel = msg.path
 		m.status = "created worktree " + dirBase(msg.path) + " (press . to start a session)"
 		m.recompute()
@@ -151,10 +140,10 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.status = "cloned " + msg.cloneName
 		}
 		m.pendingClone[msg.childJobID] = msg.cloneName
-		m.selectJobID = msg.childJobID
+		m.selectJobID, m.selectBy = msg.childJobID, time.Now().Add(m.cfg.Timeouts.Command)
 		m.retireClones()
 		m.recompute() // hides a fork that is listed under its parent's name already
-		m.highlightNew()
+		m.highlightNew(time.Now())
 		return m, nil
 
 	case tea.KeyMsg:
@@ -200,14 +189,15 @@ func (m *Model) handleRefresh(msg refreshResult) tea.Cmd {
 	m.adopt(msg)
 	m.retireClones()
 	m.recompute()
-	m.highlightNew()
+	m.highlightNew(time.Now())
 	next := waitRefresh(m.refreshes)
 	if cmd := m.openNew(time.Now()); cmd != nil {
 		return tea.Batch(next, cmd)
 	}
 	// `cav -o <name>`: on the first refresh that has sessions, resolve the
 	// name and open the match, one shot, exactly as if ↵ was pressed on it.
-	if m.autoOpen != "" && len(m.all) > 0 {
+	// It waits while a prompt is open: the prompt's keys must not go to the session.
+	if m.autoOpen != "" && len(m.all) > 0 && m.mode == modeList {
 		name := m.autoOpen
 		m.autoOpen = ""
 		if cmd := m.openByName(name); cmd != nil {
@@ -232,6 +222,7 @@ func (m *Model) adopt(msg refreshResult) {
 	m.otherCavs = msg.otherCavs
 	m.repoOf = msg.repoOf
 	m.worktrees = msg.worktrees
+	m.keepWorktreeChange()
 	m.states = msg.states
 	m.live = msg.live
 	m.auto.workers, m.auto.attached, m.auto.watchErr = msg.workers, msg.attached, msg.watchErr
@@ -284,26 +275,65 @@ func (m *Model) dropConfirmedStops() {
 // handleCreated highlights a new session, and with `cav -n -a` also opens it.
 // It can be listed already: the refresh its files started may have come first.
 func (m *Model) handleCreated(msg createdMsg) tea.Cmd {
+	now := time.Now()
 	m.status = "created " + msg.label
-	m.selectJobID = msg.jobID // "" when the id could not be read: nothing to select
+	// "" when the id could not be read: nothing to select
+	m.selectJobID, m.selectBy = msg.jobID, now.Add(m.cfg.Timeouts.Command)
 	switch {
 	case msg.attach && msg.jobID == "":
 		m.status += ", but cav could not read its job id: not opened"
 	case msg.attach:
-		m.attachJob, m.attachBy = msg.jobID, time.Now().Add(m.cfg.Timeouts.Command)
+		m.attachJob, m.attachBy = msg.jobID, now.Add(m.cfg.Timeouts.Command)
 	}
-	m.highlightNew()
-	return m.openNew(time.Now())
+	m.highlightNew(now)
+	return m.openNew(now)
 }
 
-// highlightNew moves the cursor to the new session once it is listed.
-func (m *Model) highlightNew() {
-	i := m.viewIndexByJobID(m.selectJobID)
-	if m.selectJobID == "" || i < 0 {
+// highlightNew moves the cursor to the new session once it is listed. It
+// waits while a prompt is open, and gives up after a while: a late jump would surprise.
+func (m *Model) highlightNew(now time.Time) {
+	switch i := m.viewIndexByJobID(m.selectJobID); {
+	case m.selectJobID == "":
+	case now.After(m.selectBy):
+		m.selectJobID = ""
+	case i >= 0 && m.mode == modeList:
+		m.cursor, m.previewScroll, m.selectJobID = i, 0, ""
+		m.prevAt = time.Time{} // load the preview of the newly selected session now
+	}
+}
+
+// changeWorktree shows what W or X did at once, and asks for a refresh: git
+// changes none of the files cav watches.
+func (m *Model) changeWorktree(c worktreeChange) {
+	c.until = time.Now().Add(m.cfg.Timeouts.Command)
+	m.wtChange = c
+	if m.worktrees == nil {
+		m.worktrees = map[string][]claude.Worktree{}
+	}
+	m.keepWorktreeChange()
+	rescanWorktrees.Store(true)
+	if m.act != nil {
+		m.act.refreshAgain()
+	}
+}
+
+// keepWorktreeChange applies what W or X did to the worktrees of a refresh
+// that does not show it: that refresh started before the change.
+func (m *Model) keepWorktreeChange() {
+	c := m.wtChange
+	if c.path == "" {
 		return
 	}
-	m.cursor, m.previewScroll, m.selectJobID = i, 0, ""
-	m.prevAt = time.Time{} // load the preview of the newly selected session now
+	is := func(wt claude.Worktree) bool { return wt.Path == c.path }
+	wts := m.worktrees[c.repo]
+	switch {
+	case slices.ContainsFunc(wts, is) == c.added || time.Now().After(c.until):
+		m.wtChange = worktreeChange{} // the refresh shows it, or the change is old
+	case c.added:
+		m.worktrees[c.repo] = append(slices.Clone(wts), claude.Worktree{Path: c.path, Branch: c.branch})
+	default:
+		m.worktrees[c.repo] = slices.DeleteFunc(slices.Clone(wts), is)
+	}
 }
 
 // openNew opens the session `cav -n -a` made once its worker runs: before
@@ -321,8 +351,7 @@ func (m *Model) openNew(now time.Time) tea.Cmd {
 		return nil
 	}
 	i := m.viewIndexByJobID(job)
-	// A prompt that is open takes the keys: they must not go to the session.
-	if i < 0 || !m.live[m.view[i].SessionID] || m.mode != modeList {
+	if i < 0 || !m.live[m.view[i].SessionID] || m.busyElsewhere() {
 		return nil
 	}
 	m.attachJob = ""
@@ -333,19 +362,33 @@ func (m *Model) openNew(now time.Time) tea.Cmd {
 	return m.openCurrent()
 }
 
+// busyElsewhere reports whether the user's keys go somewhere else now: to a
+// prompt, or to a session that is open from this cav (inside tmux cav keeps running).
+func (m *Model) busyElsewhere() bool {
+	return m.mode != modeList || m.openSessions > 0
+}
+
 // notOpenedNote says why the `-a` wait ended with the session not opened. It
 // is empty when the user opened the session by hand.
 func (m *Model) notOpenedNote(jobID string) string {
 	sid, live := m.sessionOfJob(jobID)
+	hint := ""
+	if cur := m.current(); cur != nil && cur.SessionID == sid {
+		hint = " (↵ opens it)"
+	}
 	switch {
-	case sid != "" && m.entered.At(sid) != 0:
+	case sid == "":
+		return "the new session did not show up in time: not opened"
+	case m.entered.At(sid) != 0:
 		return ""
 	case !live:
-		return "the new session did not start in time: not opened (↵ opens it)"
+		return "the new session did not start in time: not opened" + hint
 	case m.viewIndexByJobID(jobID) < 0:
 		return "the new session runs, but it is not in this view: not opened"
+	case m.busyElsewhere():
+		return "the new session runs, but a prompt or another session was open: not opened" + hint
 	default:
-		return "the new session started too late: not opened (↵ opens it)"
+		return "the new session started too late: not opened" + hint
 	}
 }
 
@@ -424,9 +467,9 @@ func (m *Model) handleListKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		// Create a git worktree from the selected node's repo. The name step
 		// (required) names both the worktree directory and its new branch.
 		n := m.selectedNode()
-		repo, base, ok := m.worktreeBase(n)
-		if !ok {
-			m.status = "W: " + n.label + " is not in a git repo"
+		repo, base, why := m.worktreeBase(n)
+		if why != "" {
+			m.status = "W: " + why
 			break
 		}
 		m.newKind = kindWorktree
@@ -545,7 +588,7 @@ func (m *Model) handleListKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, m.input.Focus()
 	case "R":
 		if s := m.current(); s != nil {
-			m.mode = modeRename
+			m.mode, m.editing = modeRename, s.SessionID
 			m.input.SetValue(m.displayName(*s))
 			m.input.Placeholder = "new name (empty clears override)…"
 			m.input.CursorEnd()
@@ -591,7 +634,7 @@ func (m *Model) handleListKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "L":
 		// Edit the highlighted session's labels (space-separated tags; empty clears).
 		if s := m.current(); s != nil {
-			m.mode = modeLabel
+			m.mode, m.editing = modeLabel, s.SessionID
 			m.input.SetValue(m.labels.Get(s.SessionID))
 			m.input.Placeholder = "labels (space-separated; empty clears)…"
 			m.input.CursorEnd()
@@ -730,8 +773,8 @@ func (m *Model) openCurrent() tea.Cmd {
 	if s == nil {
 		return nil
 	}
-	if !m.canAttach(s) {
-		m.status = "can't open " + m.displayName(*s) + " — " + notAttachableReason(*s)
+	if why := m.whyNotOpen(s); why != "" {
+		m.status = why
 		return nil
 	}
 	claude.EnsureTrustedWorkspace(s.CWD)       // waking a session in an untrusted worktree/repo is refused
@@ -742,12 +785,13 @@ func (m *Model) openCurrent() tea.Cmd {
 		m.err = err
 	}
 	m.markInUse(id, time.Now()) // auto-stop: opening counts, even if no refresh sees the attach
+	m.openSessions++
 	// A live worker attaches directly. A stopped or sleep-dropped session has no
 	// live worker — the daemon has released the job, so `claude attach` alone
 	// errors ("job not found" / "not known to the daemon"). Respawn it first
 	// (same job id, from the stored respawn flags), then attach — exactly what
 	// the native agents view does.
-	live := m.live[s.SessionID]
+	live := m.hasWorker(s)
 	if m.stoppedView {
 		// Resuming leaves the stopped window; the post-attach refresh reclassifies
 		// the now-active session into the main one.
@@ -793,6 +837,24 @@ func (m *Model) openCurrent() tea.Cmd {
 	})
 }
 
+// hasWorker reports whether s can be attached as it is. The list can be one
+// refresh behind for a session that was just made, so the records are read too.
+func (m *Model) hasWorker(s *claude.Session) bool {
+	return m.live[s.SessionID] || workerRuns(m.jobID(s))
+}
+
+// whyNotOpen says why s cannot be opened now, "" when it can.
+func (m *Model) whyNotOpen(s *claude.Session) string {
+	switch name := m.displayName(*s); {
+	case !m.canAttach(s):
+		return "can't open " + name + ": " + notAttachableReason(*s)
+	case m.auto.busy && m.jobID(s) == m.auto.target:
+		// The stop is on its way: an attach now would be cut off under the user.
+		return "auto-stop is stopping " + name + " right now: press ↵ again in a moment"
+	}
+	return ""
+}
+
 // popupAttachCmd runs the watchdog attach inside a floating tmux popup over
 // cav (tmux display-popup -E): keys go to the popup, cav keeps rendering
 // beneath, and when the attach ends (← kills the relaunched view, ctrl+z, or
@@ -824,7 +886,7 @@ func (m *Model) popupAttachCmd(jobID, title, note string, live bool) tea.Cmd {
 		if out, err := exec.Command("tmux", args...).CombinedOutput(); err != nil && time.Since(start) < 2*time.Second {
 			// Failed to open at all (vs. the attach running and ending) — report,
 			// with the likeliest cause called out.
-			return actionMsg{err: fmt.Errorf("tmux popup: %v: %s (popups can't nest; set attach.tmuxStyle to \"switch\" if cav runs inside one)",
+			return actionMsg{leftJob: jobID, err: fmt.Errorf("tmux popup: %v: %s (popups can't nest; set attach.tmuxStyle to \"switch\" if cav runs inside one)",
 				err, strings.TrimSpace(string(out)))}
 		}
 		return steppedOut(note, jobID)
@@ -1284,8 +1346,9 @@ func (m *Model) handleRenameKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.input.Blur()
 		return m, nil
 	case "enter":
-		if s := m.current(); s != nil {
-			if err := m.names.Set(s.SessionID, strings.TrimSpace(m.input.Value())); err != nil {
+		// The session R was pressed on: the cursor row can be another one by now.
+		if m.editing != "" {
+			if err := m.names.Set(m.editing, strings.TrimSpace(m.input.Value())); err != nil {
 				m.err = err
 			} else {
 				m.status = "renamed"
@@ -1307,8 +1370,8 @@ func (m *Model) handleLabelKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.input.Blur()
 		return m, nil
 	case "enter":
-		if s := m.current(); s != nil {
-			if err := m.labels.Set(s.SessionID, strings.Join(strings.Fields(m.input.Value()), " ")); err != nil {
+		if m.editing != "" {
+			if err := m.labels.Set(m.editing, strings.Join(strings.Fields(m.input.Value()), " ")); err != nil {
 				m.err = err
 			} else {
 				m.status = "labeled"

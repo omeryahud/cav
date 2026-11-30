@@ -1,6 +1,7 @@
 package claude
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -11,36 +12,128 @@ import (
 	"time"
 )
 
-// slowTools puts a ps, a pgrep and a git that hang in front of the real ones,
-// and gives every tool a short time limit.
-func slowTools(t *testing.T) {
+// slowTools puts a ps, a pgrep and a git in front of the real ones. Each runs
+// script, which is to hang, and every tool gets a short time limit.
+func slowTools(t *testing.T, script string) {
 	t.Helper()
 	dir := t.TempDir()
 	for _, tool := range []string{"ps", "pgrep", "git"} {
-		// exec: the script becomes the sleep, so the kill ends all of it.
-		if err := os.WriteFile(filepath.Join(dir, tool), []byte("#!/bin/sh\nexec sleep 30\n"), 0o755); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, tool), []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	orig := toolTimeout
-	toolTimeout = 200 * time.Millisecond
-	t.Cleanup(func() { toolTimeout = orig })
+	orig, origOpen := toolTimeout, leftOpen
+	toolTimeout = time.Second // a new script can take a few hundred ms to start
+	leftOpen = 200 * time.Millisecond
+	t.Cleanup(func() { toolTimeout, leftOpen = orig, origOpen })
+}
+
+// A tool that is cut off gave no answer. One that fails gave one, and one
+// that ends well gave all of it, also when a child keeps the output open.
+func TestRunToolTellsACutOffFromAnAnswer(t *testing.T) {
+	slowTools(t, "exec sleep 30")
+	if _, err := runTool("", nil, "git"); !errors.Is(err, errToolCutOff) {
+		t.Errorf("a tool that hangs: err = %v, want errToolCutOff", err)
+	}
+	slowTools(t, "exit 3")
+	if _, err := runTool("", nil, "git"); err == nil || errors.Is(err, errToolCutOff) {
+		t.Errorf("a tool that fails: err = %v, want its own error", err)
+	}
+
+	slowTools(t, "sleep 30 &\necho done")
+	toolTimeout = 20 * time.Second // the answer must not wait for this
+	start := time.Now()
+	out, err := runTool("", nil, "git")
+	if string(out) != "done\n" || err != nil || time.Since(start) > 10*time.Second {
+		t.Errorf("a tool that ends well while a child keeps the output open: %q, %v after %v; want its answer, soon",
+			out, err, time.Since(start).Round(time.Millisecond))
+	}
+}
+
+// claude can leave a child that keeps the output open (a daemon it started).
+// What claude printed is complete then: cav takes it and does not wait.
+func TestAClaudeChildThatKeepsTheOutputOpenDoesNotHoldCav(t *testing.T) {
+	orig := leftOpen
+	leftOpen = 200 * time.Millisecond
+	t.Cleanup(func() { leftOpen = orig })
+	fake := filepath.Join(t.TempDir(), "claude")
+	script := `#!/bin/sh
+sleep 30 &
+case "$1" in
+agents) echo '[]' ;;
+stop) ;;
+logs) echo screen ;;
+*) echo 'backgrounded · abcd1234 · x' ;;
+esac
+`
+	if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CLAUDE_BIN", fake)
+	t.Setenv("HOME", t.TempDir())
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	start := time.Now()
+
+	if ss, err := List(ctx); err != nil || len(ss) != 0 {
+		t.Errorf("List = %v, %v; want the empty listing", ss, err)
+	}
+	if err := Stop(ctx, "abcd1234"); err != nil {
+		t.Errorf("Stop: %v", err)
+	}
+	if id, err := Create(ctx, t.TempDir(), "x", "", "", ""); err != nil || id != "abcd1234" {
+		t.Errorf("Create = %q, %v; want the job id", id, err)
+	}
+	if id, err := Fork(ctx, "sid", "", t.TempDir(), "x"); err != nil || id != "abcd1234" {
+		t.Errorf("Fork = %q, %v; want the job id", id, err)
+	}
+	if out, err := Logs(ctx, "abcd1234"); err != nil || string(out) != "screen\n" {
+		t.Errorf("Logs = %q, %v; want what claude printed", out, err)
+	}
+	if took := time.Since(start); took > 15*time.Second {
+		t.Errorf("five claude calls took %v: cav waited for the child", took.Round(time.Millisecond))
+	}
+}
+
+func TestCountOthers(t *testing.T) {
+	for _, tc := range []struct {
+		pids string
+		me   int
+		want int
+	}{
+		{"12\n34\n56\n", 34, 2},
+		{"34\n", 34, 0},
+		{"", 34, 0},
+		{"12\n56\n", 34, 2},
+	} {
+		if got := countOthers(tc.pids, tc.me); got != tc.want {
+			t.Errorf("countOthers(%q, %d) = %d, want %d", tc.pids, tc.me, got, tc.want)
+		}
+	}
 }
 
 // The refresh loop waits for ps, pgrep and git. One that hangs must be cut
-// off, and count as "cannot tell", or the list stops for good.
+// off and count as "cannot tell", or the list never moves again.
 func TestAToolThatHangsIsCutOff(t *testing.T) {
-	slowTools(t)
 	me := os.Getpid()
-	for name, run := range map[string]func() bool{
-		"ps":    func() bool { return len(procStarts([]int{me})) == 0 },
-		"pgrep": func() bool { _, err := attachProcs(); return err != nil },
-		"git":   func() bool { _, err := execGit(t.TempDir(), "rev-parse", "--show-toplevel"); return err != nil },
+	for kind, script := range map[string]string{
+		"hangs":                      "exec sleep 30",
+		"hangs in a child process":   "sleep 30\necho late", // the kill ends the script, not the sleep
+		"prints a line, then hangs":  fmt.Sprintf("echo '%d Thu Nov 26 10:00:00 2026'\nexec sleep 30", me),
+		"prints cav, then is killed": fmt.Sprintf("echo '%d Thu Nov 26 10:00:00 2026'\nkill -9 $$", me),
 	} {
-		start := time.Now()
-		if noAnswer := run(); !noAnswer || time.Since(start) > 10*time.Second {
-			t.Errorf("a %s that hangs: no answer = %v after %v; want no answer, soon", name, noAnswer, time.Since(start).Round(time.Millisecond))
+		slowTools(t, script)
+		for name, run := range map[string]func() bool{
+			"ps":         func() bool { return procStarts([]int{me}) == nil },
+			"pgrep":      func() bool { _, err := attachProcs(); return err != nil },
+			"other cavs": func() bool { _, ok := OtherCavs(); return !ok },
+			"git":        func() bool { _, err := execGit(t.TempDir(), "rev-parse", "--show-toplevel"); return err != nil },
+		} {
+			start := time.Now()
+			if noAnswer := run(); !noAnswer || time.Since(start) > 10*time.Second {
+				t.Errorf("a %s that %s: no answer = %v after %v; want no answer, soon", name, kind, noAnswer, time.Since(start).Round(time.Millisecond))
+			}
 		}
 	}
 
@@ -48,6 +141,13 @@ func TestAToolThatHangsIsCutOff(t *testing.T) {
 	writeSessionFile(t, home, me, workerRecord(me, "aaaa0001"))
 	if got, ok := LiveSessions(); ok {
 		t.Errorf("ps gave no answer: LiveSessions() = %+v, true; want false", got)
+	}
+}
+
+// With the real pgrep the count is an answer, also when it is zero.
+func TestOtherCavsCountsWithTheRealPgrep(t *testing.T) {
+	if n, ok := OtherCavs(); !ok || n < 0 {
+		t.Errorf("OtherCavs() = %d, %v; want an answer", n, ok)
 	}
 }
 

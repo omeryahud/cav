@@ -111,9 +111,14 @@ func (w *Watcher) TrackJobs(ids []string) {
 // Repair watches the process records again when their directory was removed
 // and made again. Every refresh runs it.
 func (w *Watcher) Repair() {
-	if !slices.Contains(w.fs.WatchList(), w.sessions) {
+	if !w.Watching() {
 		_ = w.fs.Add(w.sessions)
 	}
+}
+
+// Watching reports whether fsnotify watches the process records now.
+func (w *Watcher) Watching() bool {
+	return slices.Contains(w.fs.WatchList(), w.sessions)
 }
 
 func stampOf(path string) fileStamp {
@@ -156,9 +161,8 @@ func exists(path string) bool {
 // no event. fsnotify loses a record that lived only a moment, and its name.
 func (w *Watcher) recordsChanged() bool {
 	seen := w.records
-	if stampOf(w.sessions) != w.recordsAt {
-		w.readRecords() // a record came or went
-	} else {
+	if stampOf(w.sessions) == w.recordsAt || !w.readRecords() {
+		// No record came or went, as far as cav can tell: look at each one.
 		w.records = make(map[string]fileStamp, len(seen))
 		for path := range seen {
 			w.records[path] = stampOf(path)
@@ -177,9 +181,13 @@ func (w *Watcher) sawRecords() {
 
 // readRecords takes the directory's stamp first: a change between the two
 // reads then shows as a new stamp at the next look. Key files are left out.
-func (w *Watcher) readRecords() {
-	w.recordsAt = stampOf(w.sessions)
-	entries, _ := os.ReadDir(w.sessions)
+func (w *Watcher) readRecords() (ok bool) {
+	at := stampOf(w.sessions)
+	entries, err := os.ReadDir(w.sessions)
+	if err != nil && at != (fileStamp{}) {
+		return false // the directory is there but not readable now: keep what cav knew
+	}
+	w.recordsAt = at
 	w.records = make(map[string]fileStamp, len(entries))
 	for _, e := range entries {
 		if strings.HasSuffix(e.Name(), ".json") {
@@ -187,6 +195,7 @@ func (w *Watcher) readRecords() {
 			w.records[path] = stampOf(path)
 		}
 	}
+	return true
 }
 
 func (w *Watcher) run() {

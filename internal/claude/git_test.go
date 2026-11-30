@@ -23,7 +23,10 @@ func TestWorktreesParse(t *testing.T) {
 		}
 		return nil, errors.New("unexpected")
 	})
-	wts := Worktrees("/r/cav")
+	wts, ok := Worktrees("/r/cav")
+	if !ok {
+		t.Fatal("Worktrees must report that git answered")
+	}
 	if len(wts) != 3 {
 		t.Fatalf("got %d worktrees: %+v", len(wts), wts)
 	}
@@ -77,7 +80,7 @@ func TestDefaultBranch(t *testing.T) {
 		}
 		return nil, errors.New("x")
 	})
-	if b := DefaultBranch("/r"); b != "develop" {
+	if b, ok := DefaultBranch("/r"); !ok || b != "develop" {
 		t.Errorf("origin/HEAD develop -> %q", b)
 	}
 
@@ -92,7 +95,17 @@ func TestDefaultBranch(t *testing.T) {
 		}
 		return nil, errors.New("no such ref")
 	})
-	if b := DefaultBranch("/r"); b != "main" {
+	if b, ok := DefaultBranch("/r"); !ok || b != "main" {
 		t.Errorf("main fallback -> %q", b)
+	}
+
+	// git gives no answer in time: no guess, and no second wait for it.
+	asked := 0
+	withGit(t, func(string, []string) ([]byte, error) { asked++; return nil, errToolCutOff })
+	if b, ok := DefaultBranch("/r"); ok || asked != 1 {
+		t.Errorf("git cut off: got %q, %v after %d git runs; want no answer after one run", b, ok, asked)
+	}
+	if wts, ok := Worktrees("/r"); ok || wts != nil {
+		t.Errorf("git cut off: Worktrees = %v, %v; want no answer, which is not \"no worktrees\"", wts, ok)
 	}
 }

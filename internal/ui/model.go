@@ -4,11 +4,11 @@ package ui
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -157,6 +157,14 @@ type (
 	}
 )
 
+// worktreeChange is a worktree that W made or X removed. A refresh that
+// started before the change does not know of it yet.
+type worktreeChange struct {
+	repo, path, branch string
+	added              bool
+	until              time.Time
+}
+
 // Model is the cav application state.
 type Model struct {
 	all            []claude.Session          // full list in display order
@@ -199,6 +207,10 @@ type Model struct {
 	worktrees      map[string][]claude.Worktree // repo root -> its git worktrees
 	startupLayout  bool                         // one-shot on the first refresh: fold the tree if configured, then reveal the launch directory
 	selectJobID    string                       // job id of a just-created session to highlight once it appears
+	selectBy       time.Time                    // when cav stops waiting to highlight it: a late jump would surprise
+	editing        string                       // session id that R or L was started on: the prompt acts on it, not on the cursor row
+	openSessions   int                          // sessions open from this cav now (inside tmux cav keeps running)
+	wtChange       worktreeChange               // what W or X just did, kept until a refresh shows the same
 	pendingClone   map[string]string            // jobId -> intended "copy-…" name; the clone stays hidden until it appears under it
 	pending        *claude.Session              // session awaiting delete confirmation
 	pendingKill    string                       // bulk power-save awaiting confirmation: "idle" (z) or "all" (Z)
@@ -226,6 +238,7 @@ type Model struct {
 
 	refreshes chan refreshResult // continuous background refresh results (see refreshLoop)
 	quit      chan struct{}      // closed to end the refresh loop (tests; cav itself just exits)
+	loopDone  chan struct{}      // closed when the refresh loop has ended
 	act       *activity          // last-keypress tracker driving the idle poll backoff
 
 	otherCavs  int // other cav processes seen by the last refresh (header warning)
@@ -295,8 +308,11 @@ func New(opts Options) (*Model, error) {
 func (m *Model) Init() tea.Cmd {
 	m.refreshes = make(chan refreshResult)
 	m.act = newActivity()
-	m.quit = make(chan struct{})
-	go refreshLoop(m.quit, m.refreshes, m.cfg.List, m.act, m.launchDir, m.cfg.AutoStop.After > 0)
+	m.quit, m.loopDone = make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(m.loopDone)
+		refreshLoop(m.quit, m.refreshes, m.cfg.List, m.act, m.launchDir, m.cfg.AutoStop.After > 0)
+	}()
 	return tea.Batch(waitRefresh(m.refreshes), m.startupCreate())
 }
 
@@ -427,9 +443,18 @@ var (
 	wtCache      = map[string][]claude.Worktree{}
 	wtScanAt     time.Time
 
-	mainRootFn  = claude.MainRoot
-	worktreesFn = claude.Worktrees
+	mainRootFn      = claude.MainRoot
+	worktreesFn     = claude.Worktrees
+	otherCavsFn     = claude.OtherCavs
+	defaultBranchFn = claude.DefaultBranch
 )
+
+// gitBudget is how long the git part of one refresh may take. Tests shorten it.
+var gitBudget = 5 * time.Second
+
+// rescanWorktrees asks the next refresh for a full worktree scan: W or X
+// changed the worktrees.
+var rescanWorktrees atomic.Bool
 
 // applyWorktreePaths rewrites each session's CWD to its worktree path when one
 // is known, so a worktree session nests under its worktree no matter whether
@@ -443,39 +468,53 @@ func applyWorktreePaths(sessions []claude.Session, wtByS map[string]string) {
 }
 
 func scanWorktrees(cwds []string) (map[string]string, map[string][]claude.Worktree) {
-	full := time.Since(wtScanAt) > 15*time.Second
+	full := rescanWorktrees.Swap(false) || time.Since(wtScanAt) > 15*time.Second
 	if full {
 		wtScanAt = time.Now()
 	}
+	// A git that hangs costs its time limit per call. Past the budget this
+	// refresh asks no more and shows what cav knows.
+	start := time.Now()
+	late := func() bool { return time.Since(start) > gitBudget }
+	repoOf := reposOf(cwds, full, late)
+	wtCache = worktreesOf(repoOf, full, late)
+	return repoOf, maps.Clone(wtCache) // the model changes its copy on W and X
+}
+
+// reposOf maps each cwd to its repo's main checkout, so all worktrees of a
+// repo group together. It is "" for a cwd that is in no repo.
+func reposOf(cwds []string, full bool, late func() bool) map[string]string {
 	repoOf := map[string]string{}
-	repos := map[string]bool{}
 	for _, cwd := range cwds {
 		r, ok := cwdRepoCache[cwd]
-		// Re-resolve on a full scan when the cwd is unknown or came back empty.
-		// An empty result may be a transient git failure (right after a laptop
-		// restart git can be briefly unavailable); caching it forever would drop
-		// the repo and all its worktrees from the tree until cav is relaunched.
-		if !ok || (r == "" && full) {
-			r = mainRootFn(cwd) // the repo's main checkout, so all its worktrees group together
+		// An empty answer can be a git that failed for a moment (right after a
+		// laptop restart), so a full scan asks again.
+		if (!ok || (r == "" && full)) && !late() {
+			r = mainRootFn(cwd)
 			cwdRepoCache[cwd] = r
 		}
 		repoOf[cwd] = r
-		if r != "" {
-			repos[r] = true
-		}
 	}
+	return repoOf
+}
+
+// worktreesOf lists the worktrees of each repo. No answer from git is not "no
+// worktrees": the ones cav knows are kept.
+func worktreesOf(repoOf map[string]string, full bool, late func() bool) map[string][]claude.Worktree {
 	out := map[string][]claude.Worktree{}
-	for r := range repos {
-		if !full {
-			if cached, ok := wtCache[r]; ok {
-				out[r] = cached
+	for _, r := range slices.Compact(slices.Sorted(maps.Values(repoOf))) {
+		cached, known := wtCache[r]
+		if r != "" && (full || !known) && !late() {
+			if wts, ok := worktreesFn(r); ok {
+				out[r] = wts
 				continue
 			}
 		}
-		out[r] = worktreesFn(r)
+		if known {
+			out[r] = cached
+		}
 	}
-	wtCache = out
-	return repoOf, out
+	return out
 }
 
 // activity tracks the last user input, shared between the update loop (which
@@ -486,10 +525,11 @@ type activity struct {
 	last    atomic.Int64 // unix ms of the last user keypress
 	wake    chan struct{}
 	refresh chan struct{} // the user asked for a refresh (r)
+	again   chan struct{} // cav changed something no watched file shows (a worktree)
 }
 
 func newActivity() *activity {
-	a := &activity{wake: make(chan struct{}, 1), refresh: make(chan struct{}, 1)}
+	a := &activity{wake: make(chan struct{}, 1), refresh: make(chan struct{}, 1), again: make(chan struct{}, 1)}
 	a.touch()
 	return a
 }
@@ -498,6 +538,14 @@ func newActivity() *activity {
 func (a *activity) refreshNow() {
 	select {
 	case a.refresh <- struct{}{}:
+	default:
+	}
+}
+
+// refreshAgain asks for a refresh with no full listing.
+func (a *activity) refreshAgain() {
+	select {
+	case a.again <- struct{}{}:
 	default:
 	}
 }
@@ -595,6 +643,7 @@ func (r *refresher) wait(events bool) bool {
 		return r.settle()
 	case <-r.act.refresh:
 		r.src.force = true
+	case <-r.act.again:
 	case <-key:
 	case <-time.After(every):
 	case <-r.stop:
@@ -633,25 +682,16 @@ func (r *refresher) settle() bool {
 	return true
 }
 
-// countOtherCavs reports how many other cav processes are running — forgotten
-// instances in stale terminals each poll the daemon, which is the single
-// biggest claude-related power draw measured on this machine. Shown as a
-// header warning so they get noticed and quit.
+// otherCavs is the last count of the other cav processes. The header warns
+// about them: each open cav costs work.
+var otherCavs int
+
+// countOtherCavs counts them again. When pgrep gives no answer the last count stands.
 func countOtherCavs() int {
-	ctx, cancel := context.WithTimeout(context.Background(), listTimeout)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, "pgrep", "-x", "cav").Output()
-	if err != nil {
-		return 0 // pgrep exits 1 when nothing matches, and one that hangs is cut off
+	if n, ok := otherCavsFn(); ok {
+		otherCavs = n
 	}
-	me := os.Getpid()
-	n := 0
-	for _, f := range strings.Fields(string(out)) {
-		if pid, err := strconv.Atoi(f); err == nil && pid != me {
-			n++
-		}
-	}
-	return n
+	return otherCavs
 }
 
 // waitRefresh delivers the next background refresh result to the update loop.

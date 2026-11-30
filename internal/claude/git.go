@@ -1,7 +1,7 @@
 package claude
 
 import (
-	"context"
+	"errors"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -14,14 +14,10 @@ type Worktree struct {
 	Branch string
 }
 
-// execGit runs a git query in dir, with a time limit: the refresh loop waits
-// for it. It is a package variable so tests can stub it.
+// execGit runs a git query in dir, with the time limit of every tool. It is
+// a package variable so tests can stub it.
 var execGit = func(dir string, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), toolTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", args...)
-	cmd.Dir = dir
-	return cmd.Output()
+	return runTool(dir, nil, "git", args...)
 }
 
 // RepoRoot returns the top-level directory of the git repo containing cwd,
@@ -55,13 +51,12 @@ func MainRoot(cwd string) string {
 }
 
 // Worktrees lists every worktree of the repo at repoRoot (the main checkout
-// plus each linked worktree), each with its checked-out branch.
-func Worktrees(repoRoot string) []Worktree {
+// plus each linked worktree), each with its branch. ok is false when git failed.
+func Worktrees(repoRoot string) (wts []Worktree, ok bool) {
 	out, err := execGit(repoRoot, "worktree", "list", "--porcelain")
 	if err != nil {
-		return nil
+		return nil, false
 	}
-	var wts []Worktree
 	var cur Worktree
 	flush := func() {
 		if cur.Path != "" {
@@ -80,26 +75,34 @@ func Worktrees(repoRoot string) []Worktree {
 		}
 	}
 	flush()
-	return wts
+	return wts, true
 }
 
 // DefaultBranch is the repo's default branch: origin/HEAD when known, else
-// main, else master, else the branch currently checked out at the root.
-func DefaultBranch(repoRoot string) string {
-	if out, err := execGit(repoRoot, "symbolic-ref", "--short", "refs/remotes/origin/HEAD"); err == nil {
-		if b := strings.TrimSpace(string(out)); b != "" {
-			return strings.TrimPrefix(b, "origin/")
+// main, else master, else the branch checked out at the root. ok is false
+// when git did not answer in time: a guess could base a worktree on the wrong branch.
+func DefaultBranch(repoRoot string) (branch string, ok bool) {
+	cutOff := false
+	git := func(args ...string) (string, bool) {
+		if cutOff {
+			return "", false // git hangs: do not wait for it once more
 		}
+		out, err := execGit(repoRoot, args...)
+		cutOff = errors.Is(err, errToolCutOff)
+		return strings.TrimSpace(string(out)), err == nil
+	}
+	if b, ok := git("symbolic-ref", "--short", "refs/remotes/origin/HEAD"); ok && b != "" {
+		return strings.TrimPrefix(b, "origin/"), true
 	}
 	for _, b := range []string{"main", "master"} {
-		if _, err := execGit(repoRoot, "rev-parse", "--verify", "--quiet", "refs/heads/"+b); err == nil {
-			return b
+		if _, ok := git("rev-parse", "--verify", "--quiet", "refs/heads/"+b); ok {
+			return b, true
 		}
 	}
-	if out, err := execGit(repoRoot, "rev-parse", "--abbrev-ref", "HEAD"); err == nil {
-		return strings.TrimSpace(string(out))
+	if b, ok := git("rev-parse", "--abbrev-ref", "HEAD"); ok {
+		return b, true
 	}
-	return "main"
+	return "main", !cutOff
 }
 
 // BranchAt is the branch checked out in the worktree at path (for basing a new

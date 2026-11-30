@@ -21,10 +21,11 @@ func attachModel(t *testing.T) (m *Model, fresh string, listing func(live bool) 
 	m = openModel(t, "aaa", "fresh")
 	m.refreshes = make(chan refreshResult)
 	close(m.refreshes) // the wait for the next refresh returns at once: see commands
+	old := m.all[0].SessionID
 	fresh = m.all[1].SessionID
 	listing = func(live bool) refreshResult {
-		return refreshResult{sessions: m.all, roster: claude.Roster{fresh: "job1"},
-			states: map[string]string{}, live: map[string]bool{fresh: live}}
+		return refreshResult{sessions: m.all, roster: claude.Roster{old: "job0", fresh: "job1"},
+			states: map[string]string{}, live: map[string]bool{old: true, fresh: live}}
 	}
 	return m, fresh, listing
 }
@@ -65,7 +66,7 @@ func TestAttachNewOpensTheSessionOnceItsWorkerRuns(t *testing.T) {
 		t.Fatalf("no worker yet: cursor on %+v, opened = %v, waiting for %q; want it highlighted and still waiting", cur, opened(m, fresh), m.attachJob)
 	}
 
-	m.cursor = 0 // the user moved on meanwhile
+	m.cursor = 0 // the user went to another row meanwhile
 	_, cmd := m.update(listing(true))
 	if cur := m.current(); !opened(m, fresh) || m.attachJob != "" || cur == nil || cur.SessionID != fresh {
 		t.Errorf("the worker runs: opened = %v, still waiting for %q, cursor on %+v; want the session opened", opened(m, fresh), m.attachJob, cur)
@@ -148,8 +149,8 @@ func TestAttachNewSaysWhyItDidNotOpen(t *testing.T) {
 	}
 	m, _, _ = attachModel(t)
 	m.Update(createdMsg{jobID: "job9", label: "lost", attach: true}) // never listed
-	if late(m); !strings.Contains(m.status, "did not start") {
-		t.Errorf("never listed: note %q, want one that says it did not start", m.status)
+	if late(m); !strings.Contains(m.status, "did not show up") || strings.Contains(m.status, "↵") {
+		t.Errorf("never listed: note %q, want one that says it did not show up, with no hint to press enter", m.status)
 	}
 
 	m, fresh, listing := attachModel(t)
@@ -176,18 +177,47 @@ func TestAttachNewSaysWhyItDidNotOpen(t *testing.T) {
 // A prompt that is open takes the keys. Opening the session under it would
 // send the `y` meant for the prompt into the session.
 func TestAttachNewWaitsWhileAPromptIsOpen(t *testing.T) {
+	for _, prompt := range []mode{modeFilter, modeSearch, modeNew, modeNewProject, modeNewName, modeConfirm, modeRename, modeLabel} {
+		m, fresh, listing := attachModel(t)
+		m.Update(createdMsg{jobID: "job1", label: "fresh", attach: true})
+		m.mode = prompt
+		m.Update(listing(true))
+		if opened(m, fresh) || m.attachJob != "job1" {
+			t.Fatalf("prompt %d is open: opened = %v, waiting for %q; want the open to wait", prompt, opened(m, fresh), m.attachJob)
+		}
+
+		m.mode = modeList
+		m.Update(tickMsg{})
+		if !opened(m, fresh) {
+			t.Errorf("prompt %d is closed: the next tick must open the session", prompt)
+		}
+	}
+}
+
+// When the wait ends while a prompt is still open, the note must not blame
+// the session: it ran in time.
+func TestAttachNewSaysWhenAPromptWasInTheWay(t *testing.T) {
 	m, fresh, listing := attachModel(t)
 	m.Update(createdMsg{jobID: "job1", label: "fresh", attach: true})
+	m.Update(listing(false)) // the cursor goes to the new session
 	m.mode = modeConfirm
 	m.Update(listing(true))
-	if opened(m, fresh) || m.attachJob != "job1" {
-		t.Fatalf("a prompt is open: opened = %v, waiting for %q; want the open to wait", opened(m, fresh), m.attachJob)
+	m.attachBy = time.Now().Add(-time.Second)
+	m.Update(tickMsg{})
+	if opened(m, fresh) || !strings.Contains(m.status, "a prompt or another session was open") || !strings.Contains(m.status, "↵ opens it") {
+		t.Errorf("opened = %v, note %q; want the real reason, and the hint: the cursor is on the session", opened(m, fresh), m.status)
 	}
 
-	m.mode = modeList
+	m, fresh, listing = attachModel(t)
+	m.Update(createdMsg{jobID: "job1", label: "fresh", attach: true})
+	m.Update(listing(false))
+	m.cursor = 0 // the user went to the other row
+	m.mode = modeConfirm
+	m.Update(listing(true))
+	m.attachBy = time.Now().Add(-time.Second)
 	m.Update(tickMsg{})
-	if !opened(m, fresh) {
-		t.Error("the prompt is closed: the next tick must open the session")
+	if opened(m, fresh) || !strings.Contains(m.status, "a prompt or another session was open") || strings.Contains(m.status, "↵") {
+		t.Errorf("opened = %v, note %q; want the reason with no hint: enter would open another session", opened(m, fresh), m.status)
 	}
 }
 
@@ -200,10 +230,45 @@ func TestAttachNewDoesNotOpenWhatTheUserOpened(t *testing.T) {
 	if cmd := m.openCurrent(); cmd == nil {
 		t.Fatal("setup: the session should open by hand")
 	}
-	m.cursor = 0 // stepped out, moved on
-	m.Update(listing(true))
+	m.Update(listing(true)) // the worker runs while the user is inside the session
+	if m.attachJob != "job1" {
+		t.Fatal("while a session is open from this cav, -a must wait")
+	}
+	m.Update(steppedOut("← back from fresh", "job1"))
+	m.cursor = 0 // the user goes to another row
+	m.Update(tickMsg{})
 	if m.attachJob != "" || m.cursor != 0 {
-		t.Errorf("the worker runs: still waiting for %q, cursor at %d; want no second open and the cursor left alone", m.attachJob, m.cursor)
+		t.Errorf("after stepping out: still waiting for %q, cursor at %d; want no second open and the cursor left alone", m.attachJob, m.cursor)
+	}
+}
+
+// Inside tmux cav keeps running while a session is open. -a must not open
+// the new session over it: the keys typed there would go to the new one.
+func TestAttachNewWaitsWhileAnotherSessionIsOpen(t *testing.T) {
+	m, fresh, listing := attachModel(t)
+	m.Update(createdMsg{jobID: "job1", label: "fresh", attach: true})
+	m.Update(listing(false))
+	m.cursor = 0
+	m.Update(steppedOut("← back from aaa", "job0")) // nothing is open: this must not count below zero
+	// Two sessions opened by hand: with the pane style cav stays usable beside the first.
+	if a, b := m.openCurrent(), m.openCurrent(); a == nil || b == nil || m.openSessions != 2 {
+		t.Fatalf("setup: both opens should start, %d sessions open", m.openSessions)
+	}
+	m.Update(listing(true))
+	if opened(m, fresh) {
+		t.Fatal("another session is open from this cav: the new one must not open over it")
+	}
+
+	m.Update(steppedOut("← back from aaa", ""))
+	m.Update(steppedOut("← back from aaa", "job0"))
+	m.Update(tickMsg{})
+	if opened(m, fresh) {
+		t.Fatal("one of two sessions is still open, and a step-out that names no job must not count")
+	}
+	m.Update(steppedOut("← back from aaa", "job0"))
+	m.Update(tickMsg{})
+	if !opened(m, fresh) {
+		t.Error("the other session is closed: the next tick must open the new one")
 	}
 }
 
@@ -229,26 +294,48 @@ func TestAttachTravelsWithTheCreateItBelongsTo(t *testing.T) {
 	}
 }
 
-// Init starts the refresh loop and, for `cav -n`, the create.
+// Init starts the refresh loop with the model's own settings and, for
+// `cav -n`, the create. The loop is stopped, and waited for, when the test ends.
 func TestInitStartsTheLoopAndTheStartupCreate(t *testing.T) {
 	loopHome(t)
 	fakeClaude(t)
-	start := func(newDir string) (*Model, tea.Cmd) {
-		m := openModel(t, "aaa")
+	stubLiveRecords(t, nil, true)
+	listings := countListings(t)
+	stubAttachTargets(t, nil, true)
+	// One loop at a time: the loop keeps its worktree caches in package variables.
+	start := func(newDir string) (m *Model, cmd tea.Cmd, stop func()) {
+		m = openModel(t, "aaa")
+		m.launchDir = t.TempDir()
+		m.cfg.AutoStop.After = time.Minute
+		m.cfg.List.SafetyPoll = time.Millisecond // so every refresh asks for the full listing
 		m.initNewDir, m.initNewName = newDir, "x"
-		cmd := m.Init()
-		t.Cleanup(func() { close(m.quit) })
-		return m, cmd
+		cmd = m.Init()
+		return m, cmd, func() { close(m.quit); <-m.loopDone }
 	}
 
-	_, cmd := start("")
+	m, cmd, stop := start("")
+	defer func() { stop() }()
 	if cmd == nil {
 		t.Fatal("Init must wait for the first refresh")
 	}
-	if _, ok := cmd().(refreshResult); !ok {
-		t.Error("with no -n, Init returns only the wait for a refresh, and the loop must send one")
+	first, ok := cmd().(refreshResult)
+	if !ok {
+		t.Fatal("with no -n, Init returns only the wait for a refresh")
 	}
-	_, cmd = start(t.TempDir())
+	if first.attached == nil {
+		t.Error("auto-stop is on: the loop must scan who is attached")
+	}
+	if _, ok := first.repoOf[m.launchDir]; !ok {
+		t.Error("the loop must look up the launch directory's repo")
+	}
+	before := listings.Load()
+	waitRefresh(m.refreshes)()
+	if listings.Load() == before {
+		t.Error("the loop must run with the model's list settings: this one lists at every refresh")
+	}
+
+	stop()
+	_, cmd, stop = start(t.TempDir())
 	if batch, ok := cmd().(tea.BatchMsg); !ok || len(batch) != 2 {
 		t.Errorf("with -n, Init must return the wait for a refresh and the create, got %d commands", len(batch))
 	}

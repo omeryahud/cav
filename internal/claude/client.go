@@ -180,10 +180,18 @@ func Bin() string {
 	return bin
 }
 
+// claudeCmd is a claude command with a time limit (ctx) that holds: a child
+// that keeps the output open after claude ended or was killed is not waited for.
+func claudeCmd(ctx context.Context, dir string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, Bin(), args...)
+	cmd.Dir, cmd.WaitDelay = dir, leftOpen
+	return cmd
+}
+
 // List returns current sessions from `claude agents --json`.
 func List(ctx context.Context) ([]Session, error) {
-	out, err := exec.CommandContext(ctx, Bin(), "agents", "--json").Output()
-	if err != nil {
+	out, err := claudeCmd(ctx, "", "agents", "--json").Output()
+	if err = ended(err); err != nil {
 		return nil, fmt.Errorf("claude agents --json: %w", err)
 	}
 	var ss []Session
@@ -195,7 +203,7 @@ func List(ctx context.Context) ([]Session, error) {
 
 // Stop terminates a session (process dies; history/transcript is retained).
 func Stop(ctx context.Context, id string) error {
-	if out, err := exec.CommandContext(ctx, Bin(), "stop", id).CombinedOutput(); err != nil {
+	if out, err := claudeCmd(ctx, "", "stop", id).CombinedOutput(); ended(err) != nil {
 		return fmt.Errorf("claude stop: %w: %s", err, out)
 	}
 	return nil
@@ -228,12 +236,8 @@ func createArgs(name, prompt, model, effort string) []string {
 // output, for attaching to it; the id is "" if it couldn't be parsed.
 func Create(ctx context.Context, cwd, name, prompt, model, effort string) (string, error) {
 	EnsureTrustedWorkspace(cwd) // a fresh worktree/repo is untrusted; claude --bg would refuse
-	cmd := exec.CommandContext(ctx, Bin(), createArgs(name, prompt, model, effort)...)
-	if cwd != "" {
-		cmd.Dir = cwd
-	}
-	out, err := cmd.CombinedOutput()
-	if err != nil {
+	out, err := claudeCmd(ctx, cwd, createArgs(name, prompt, model, effort)...).CombinedOutput()
+	if err = ended(err); err != nil {
 		return "", fmt.Errorf("claude --bg: %w: %s", err, out)
 	}
 	return parseJobID(string(out)), nil
@@ -406,12 +410,8 @@ func Fork(ctx context.Context, parentSessionID, parentJobID, cwd, name string) (
 		args = append(args, "--name", name)
 	}
 	EnsureTrustedWorkspace(cwd)
-	cmd := exec.CommandContext(ctx, Bin(), args...)
-	if cwd != "" {
-		cmd.Dir = cwd
-	}
-	out, err := cmd.CombinedOutput()
-	if err != nil {
+	out, err := claudeCmd(ctx, cwd, args...).CombinedOutput()
+	if err = ended(err); err != nil {
 		return "", fmt.Errorf("claude --bg --resume --fork-session: %w: %s", err, out)
 	}
 	return parseJobID(string(out)), nil
@@ -422,8 +422,8 @@ func Fork(ctx context.Context, parentSessionID, parentJobID, cwd, name string) (
 // the screen). Only works for a session with a live daemon worker; a
 // stopped/exited session yields an error ("job not found").
 func Logs(ctx context.Context, id string) ([]byte, error) {
-	out, err := exec.CommandContext(ctx, Bin(), "logs", id).Output()
-	if err != nil {
+	out, err := claudeCmd(ctx, "", "logs", id).Output()
+	if err = ended(err); err != nil {
 		return nil, fmt.Errorf("claude logs: %w", err)
 	}
 	return out, nil

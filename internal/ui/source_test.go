@@ -115,6 +115,30 @@ func TestSessionSourceKeepsTheLastListingWhenClaudeFails(t *testing.T) {
 	}
 }
 
+// A session that was just made can have a worker the list does not show yet.
+// The records tell, so enter attaches and does not respawn a starting worker.
+func TestWorkerRunsLooksAtTheRecordsNow(t *testing.T) {
+	stubLiveRecords(t, []claude.Session{worker("aaaa0001", "busy")}, true)
+	if !workerRuns("aaaa0001") || workerRuns("bbbb0001") || workerRuns("") {
+		t.Error("workerRuns must be true for the job with a record, and only for it")
+	}
+
+	m := openModel(t, "fresh")
+	fresh := m.all[0]
+	m.roster = claude.Roster{fresh.SessionID: "aaaa0001"}
+	if !m.hasWorker(&fresh) {
+		t.Error("a session with a worker record must count as live before the list shows it")
+	}
+	m.roster[fresh.SessionID] = "bbbb0001"
+	if m.hasWorker(&fresh) {
+		t.Error("a session with no record and not in the live set has no worker")
+	}
+	m.live[fresh.SessionID] = true
+	if !m.hasWorker(&fresh) {
+		t.Error("a session in the live set counts as live")
+	}
+}
+
 // Without the records cav asks claude on every refresh, as it always did.
 func TestSessionSourceFallsBackToClaude(t *testing.T) {
 	stubLiveRecords(t, nil, false)
@@ -134,7 +158,7 @@ func TestSessionSourceFallsBackToClaude(t *testing.T) {
 	}
 }
 
-// The CLI call has its time limit to itself. Reading the records first can
+// The CLI call has a time limit of its own. Reading the records first can
 // take seconds when ps is slow, and that must not come out of the call's time.
 func TestSessionSourceGivesTheListingItsFullTime(t *testing.T) {
 	origRecords, origList := liveRecords, liveSessions
@@ -324,6 +348,19 @@ func TestWaitEndsOnRTheIntervalAndAStop(t *testing.T) {
 		t.Error("r must end the wait and ask for a full listing")
 	}
 
+	r.src.force = false
+	r.act.refreshAgain()
+	ended := make(chan bool, 1)
+	go func() { ended <- r.wait(true) }()
+	select {
+	case ok := <-ended:
+		if !ok || r.src.force {
+			t.Errorf("a change cav made: wait = %v, full listing = %v; want a refresh with no full listing", ok, r.src.force)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a change cav made (W, X) must end the wait")
+	}
+
 	r.l.SafetyPoll = 10 * time.Millisecond
 	if !r.wait(true) {
 		t.Error("the interval must end the wait")
@@ -400,21 +437,13 @@ func TestRefreshLoopRefreshesWhenAWorkersJobRecordIsReplaced(t *testing.T) {
 
 // The loop must repair the watch before each refresh: when the records
 // directory was removed and made again, fsnotify has dropped its watch.
-func TestRefreshLoopRepairsTheRecordsWatch(t *testing.T) {
+func TestTheLoopRepairsTheRecordsWatch(t *testing.T) {
 	sessions := loopHome(t)
-	stubLiveRecords(t, nil, true)
-	stubLiveSessions(t, nil, nil)
-	stubAttachTargets(t, nil, true)
-	l := config.Defaults().List
-	l.MinRefresh, l.SafetyPoll = time.Millisecond, time.Hour
-	next, act := startLoop(t, l)
-	if _, ok := next(slowRefresh); !ok {
-		t.Fatal("no first refresh")
-	}
-	quiet := func() {
-		for ok := true; ok; {
-			_, ok = next(2 * time.Second)
-		}
+	r := &refresher{l: config.Defaults().List, act: newActivity(), src: &sessionSource{}}
+	t.Cleanup(r.closeWatch)
+	r.ensureWatch()
+	if r.watch == nil || !r.watch.Watching() || r.src.polling || r.src.track == nil {
+		t.Fatalf("the first refresh must start the watcher: watch = %v, polling = %v", r.watch != nil, r.src.polling)
 	}
 
 	if err := os.RemoveAll(sessions); err != nil {
@@ -423,22 +452,15 @@ func TestRefreshLoopRepairsTheRecordsWatch(t *testing.T) {
 	if err := os.MkdirAll(sessions, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	quiet()
-	act.refreshNow() // any refresh repairs the watch
-	if _, ok := next(slowRefresh); !ok {
-		t.Fatal("no refresh on r")
+	for end := time.Now().Add(slowRefresh); r.watch.Watching() && time.Now().Before(end); {
+		time.Sleep(10 * time.Millisecond) // fsnotify drops the watch when it sees the directory go
 	}
-	record := filepath.Join(sessions, "123.json")
-	if err := os.WriteFile(record, []byte("{}"), 0o644); err != nil {
-		t.Fatal(err)
+	if r.watch.Watching() {
+		t.Fatal("setup: fsnotify should have dropped the watch of the removed directory")
 	}
-	quiet()
-	// A write in place leaves the directory as it was: only fsnotify sees it.
-	if err := os.WriteFile(record, []byte(`{"status":"idle"}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := next(slowRefresh); !ok {
-		t.Error("a record written in place in the new directory must start a refresh")
+	r.ensureWatch()
+	if !r.watch.Watching() {
+		t.Error("the next refresh must watch the records again")
 	}
 }
 
